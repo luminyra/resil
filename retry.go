@@ -1,0 +1,191 @@
+package resil
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"math/rand/v2"
+	"time"
+)
+
+// Default values used by [Retry] for fields left at zero.
+const (
+	DefaultAttempts   = 3
+	DefaultDelay      = 100 * time.Millisecond
+	DefaultMultiplier = 2.0
+)
+
+// Retry runs an operation again when it fails, waiting longer before each new
+// attempt. The zero value is ready to use: three attempts, waiting 100ms and
+// then 200ms. A Retry holds no state, so one value can be shared by any
+// number of goroutines.
+type Retry struct {
+	// Attempts is the total number of attempts, including the first one. One
+	// means no retries. Zero means DefaultAttempts.
+	Attempts int
+
+	// Delay is the wait before the first retry. Zero means DefaultDelay.
+	Delay time.Duration
+
+	// MaxDelay caps the wait between attempts. Zero means no cap.
+	MaxDelay time.Duration
+
+	// Multiplier grows the wait after each retry: Delay, Delay*Multiplier,
+	// Delay*Multiplier², and so on. One gives a constant wait. Zero means
+	// DefaultMultiplier. It must not be below one.
+	Multiplier float64
+
+	// Jitter shortens each wait by a random fraction in [0, Jitter), so that
+	// clients that failed together do not retry together. It must be in
+	// [0, 1]. Zero disables it.
+	Jitter float64
+
+	// Retryable reports whether an error is worth another attempt. When nil,
+	// every error is retried except [ErrOpen]. Errors wrapped with [Stop] are
+	// never retried, whatever Retryable says.
+	Retryable func(error) bool
+
+	// OnRetry, when set, is called after a failed attempt and before waiting
+	// for the next one. attempt is the number of the attempt that failed,
+	// starting at 1. It runs on the caller's goroutine.
+	OnRetry func(attempt int, err error, wait time.Duration)
+}
+
+// Do calls op until it succeeds, returns an error that should not be retried,
+// or runs out of attempts, and returns op's last error unchanged.
+//
+// Do stops waiting as soon as ctx is done. If that happens between attempts,
+// the returned error matches both ctx's error and op's last error with
+// [errors.Is]. If the Retry's fields are invalid, Do returns an error
+// without calling op.
+func (r Retry) Do(ctx context.Context, op func(context.Context) error) error {
+	_, err := r.Get(ctx, func(ctx context.Context) (struct{}, error) {
+		return struct{}{}, op(ctx)
+	})
+	return err
+}
+
+// Get is like [Retry.Do] for operations that return a value. It returns the
+// value and error of op's last attempt.
+func (r Retry) Get[T any](ctx context.Context, op func(context.Context) (T, error)) (T, error) {
+	if err := r.validate(); err != nil {
+		var zero T
+		return zero, err
+	}
+	attempts := cmpOr(r.Attempts, DefaultAttempts)
+	for attempt := 1; ; attempt++ {
+		value, err := op(ctx)
+		if err == nil || attempt >= attempts || ctx.Err() != nil || !r.retryable(err) {
+			return value, err
+		}
+		wait := r.wait(attempt)
+		if r.OnRetry != nil {
+			r.OnRetry(attempt, err, wait)
+		}
+		if ctxErr := sleep(ctx, wait); ctxErr != nil {
+			return value, &interruptedError{ctxErr: ctxErr, last: err, attempts: attempt}
+		}
+	}
+}
+
+func (r Retry) validate() error {
+	var errs []error
+	if r.Attempts < 0 {
+		errs = append(errs, fmt.Errorf("attempts must not be negative, got %d", r.Attempts))
+	}
+	if r.Delay < 0 {
+		errs = append(errs, fmt.Errorf("delay must not be negative, got %s", r.Delay))
+	}
+	if r.MaxDelay < 0 {
+		errs = append(errs, fmt.Errorf("max delay must not be negative, got %s", r.MaxDelay))
+	}
+	if r.Multiplier != 0 && !(r.Multiplier >= 1) { // also rejects NaN
+		errs = append(errs, fmt.Errorf("multiplier must be at least 1, got %v", r.Multiplier))
+	}
+	if !(r.Jitter >= 0 && r.Jitter <= 1) {
+		errs = append(errs, fmt.Errorf("jitter must be in [0, 1], got %v", r.Jitter))
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("resil: invalid retry: %w", errors.Join(errs...))
+	}
+	return nil
+}
+
+func (r Retry) retryable(err error) bool {
+	if _, ok := errors.AsType[*stopError](err); ok {
+		return false
+	}
+	if r.Retryable != nil {
+		return r.Retryable(err)
+	}
+	return !errors.Is(err, ErrOpen)
+}
+
+// wait returns how long to wait after the given failed attempt.
+func (r Retry) wait(attempt int) time.Duration {
+	delay := float64(cmpOr(r.Delay, DefaultDelay))
+	delay *= math.Pow(cmpOr(r.Multiplier, DefaultMultiplier), float64(attempt-1))
+	if r.MaxDelay > 0 {
+		delay = min(delay, float64(r.MaxDelay))
+	}
+	delay = min(delay, math.MaxInt64)
+	if r.Jitter > 0 {
+		delay -= delay * r.Jitter * rand.Float64()
+	}
+	return time.Duration(delay)
+}
+
+func sleep(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// cmpOr returns v, or def when v is zero.
+func cmpOr[T comparable](v, def T) T {
+	var zero T
+	if v == zero {
+		return def
+	}
+	return v
+}
+
+// interruptedError reports that ctx ended while waiting for the next attempt.
+type interruptedError struct {
+	ctxErr   error
+	last     error
+	attempts int
+}
+
+func (e *interruptedError) Error() string {
+	return fmt.Sprintf("resil: %v after %d attempts: %v", e.ctxErr, e.attempts, e.last)
+}
+
+func (e *interruptedError) Unwrap() []error { return []error{e.ctxErr, e.last} }
+
+// Stop marks err as not worth retrying: [Retry] returns it immediately,
+// whatever Retry.Retryable says. The returned error has the same message as
+// err and matches it with [errors.Is] and [errors.As]. Stop(nil) returns nil.
+//
+// Use it inside an operation for failures that another attempt cannot fix,
+// such as invalid input or a 404 response.
+func Stop(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &stopError{err: err}
+}
+
+type stopError struct{ err error }
+
+func (e *stopError) Error() string { return e.err.Error() }
+func (e *stopError) Unwrap() error { return e.err }
