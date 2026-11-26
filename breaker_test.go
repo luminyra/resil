@@ -398,3 +398,60 @@ func BenchmarkBreakerClosedParallel(b *testing.B) {
 		}
 	})
 }
+
+func TestBreakerCallbackPanicReleasesProbe(t *testing.T) {
+	recovered := func(fn func()) (v any) {
+		defer func() { v = recover() }()
+		fn()
+		return nil
+	}
+	t.Run("OnStateChange", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var isBroken bool
+			b := mustBreaker(t, BreakerConfig{Failures: 1, Cooldown: time.Second, OnStateChange: func(from, to State) {
+				if to == HalfOpen && !isBroken {
+					isBroken = true
+					panic("logger bug")
+				}
+			}})
+			b.Do(t.Context(), fail)
+			time.Sleep(time.Second)
+			// The call that moves the breaker to half-open panics in the
+			// callback before running op.
+			ran := false
+			if got := recovered(func() { b.Do(t.Context(), func(context.Context) error { ran = true; return nil }) }); got != "logger bug" || ran {
+				t.Fatalf("panic = %v, op ran %t", got, ran)
+			}
+			if err := b.Do(t.Context(), succeed); err != nil {
+				t.Fatalf("next probe = %v, want it let through", err)
+			}
+			if s := b.State(); s != Closed {
+				t.Fatalf("state = %s, want closed", s)
+			}
+		})
+	})
+	t.Run("IsFailure", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			isBroken := false
+			b := mustBreaker(t, BreakerConfig{Failures: 1, Cooldown: time.Second, IsFailure: func(error) bool {
+				if isBroken {
+					panic("classifier bug")
+				}
+				return true
+			}})
+			b.Do(t.Context(), fail)
+			time.Sleep(time.Second)
+			isBroken = true
+			if got := recovered(func() { b.Do(t.Context(), fail) }); got != "classifier bug" {
+				t.Fatalf("panic = %v", got)
+			}
+			isBroken = false
+			if s := b.State(); s != HalfOpen {
+				t.Fatalf("state = %s, want half-open: the probe was not counted", s)
+			}
+			if err := b.Do(t.Context(), succeed); err != nil {
+				t.Fatalf("next probe = %v, want it let through", err)
+			}
+		})
+	})
+}

@@ -16,8 +16,8 @@ const (
 
 // ErrOpen is returned by a [Breaker] that refuses to run an operation,
 // because it is open or because its single half-open probe is already
-// running. [Retry] does not retry it by default.
-var ErrOpen = errors.New("resil: breaker is open")
+// running. It matches [ErrRejected], so [Retry] does not retry it by default.
+var ErrOpen error = &rejection{"resil: breaker is open"}
 
 // State is the state of a [Breaker].
 type State int
@@ -186,20 +186,25 @@ func (b *Breaker) Do(ctx context.Context, op func(context.Context) error) error 
 }
 
 // Get is like [Breaker.Do] for operations that return a value.
+//
+// A panic in OnStateChange or IsFailure propagates too, but says nothing
+// about the dependency: the call is released without being counted, so a
+// half-open breaker lets the next probe through.
 func (b *Breaker) Get[T any](ctx context.Context, op func(context.Context) (T, error)) (value T, err error) {
-	generation, ok := b.admit()
+	generation, ok, from, to := b.admit()
 	if !ok {
+		b.notify(from, to)
 		return value, ErrOpen
 	}
-	completed := false
-	defer func() {
-		if !completed { // op panicked
-			b.complete(generation, failure)
-		}
-	}()
+	// The call is completed exactly once, however Get ends; result says how
+	// far it got.
+	result := ignored
+	defer func() { b.complete(generation, result) }()
+	b.notify(from, to)
+	result = failure // until op returns, a panic or Goexit in it is a failure
 	value, err = op(ctx)
-	completed = true
-	b.complete(generation, b.classify(ctx, err))
+	result = ignored // a panic in IsFailure is not counted
+	result = b.classify(ctx, err)
 	return value, err
 }
 
@@ -215,7 +220,7 @@ func (b *Breaker) classify(ctx context.Context, err error) outcome {
 	switch {
 	case err == nil:
 		return success
-	case ctx.Err() != nil && errors.Is(err, ctx.Err()):
+	case ctx.Err() != nil && errors.Is(err, ctx.Err()), errors.Is(err, ErrRejected):
 		return ignored
 	case b.isFailure != nil && !b.isFailure(err):
 		return success
@@ -224,11 +229,14 @@ func (b *Breaker) classify(ctx context.Context, err error) outcome {
 	}
 }
 
-// admit reports whether a call may run, and the generation it runs in.
-func (b *Breaker) admit() (uint64, bool) {
+// admit reports whether a call may run, the generation it runs in, and the
+// state change to notify. The caller notifies, so that a call admitted as the
+// half-open probe is already set to complete if OnStateChange panics.
+func (b *Breaker) admit() (generation uint64, ok bool, from, to State) {
 	b.mu.Lock()
-	from, to := b.advance()
-	ok := true
+	defer b.mu.Unlock()
+	from, to = b.advance()
+	ok = true
 	switch b.state {
 	case Open:
 		ok = false
@@ -236,10 +244,7 @@ func (b *Breaker) admit() (uint64, bool) {
 		ok = !b.probing
 		b.probing = true
 	}
-	generation := b.generation
-	b.mu.Unlock()
-	b.notify(from, to)
-	return generation, ok
+	return b.generation, ok, from, to
 }
 
 // complete records the outcome of a call admitted in the given generation.

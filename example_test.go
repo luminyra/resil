@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync/atomic"
 	"time"
 
 	"github.com/luminyra/resil"
@@ -32,6 +33,44 @@ func Example() {
 	})
 	fmt.Println(name, err, calls)
 	// Output: alice <nil> 3
+}
+
+func ExampleBulkhead() {
+	bulkhead, err := resil.NewBulkhead(resil.BulkheadConfig{MaxConcurrent: 1})
+	if err != nil {
+		panic(err)
+	}
+	inside := make(chan struct{})
+	done := make(chan struct{})
+	go bulkhead.Do(context.Background(), func(context.Context) error {
+		close(inside)
+		<-done // a slow call holds the only slot
+		return nil
+	})
+	<-inside
+
+	err = bulkhead.Do(context.Background(), func(context.Context) error { return nil })
+	fmt.Println(err, errors.Is(err, resil.ErrRejected))
+	close(done)
+	// Output: resil: bulkhead is full true
+}
+
+func ExampleHedge() {
+	var calls atomic.Int32 // calls run concurrently
+	fetch := func(ctx context.Context) (string, error) {
+		if calls.Add(1) == 1 { // the first replica is slow
+			select {
+			case <-time.After(time.Second):
+				return "slow replica", nil
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+		}
+		return "fast replica", nil
+	}
+	answer, err := resil.Hedge{Delay: 10 * time.Millisecond}.Get(context.Background(), fetch)
+	fmt.Println(answer, err)
+	// Output: fast replica <nil>
 }
 
 func ExampleRetry() {

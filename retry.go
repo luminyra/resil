@@ -42,7 +42,8 @@ type Retry struct {
 	Jitter float64
 
 	// Retryable reports whether an error is worth another attempt. When nil,
-	// every error is retried except [ErrOpen]. Errors wrapped with [Stop] are
+	// every error is retried except rejections matching [ErrRejected], such as
+	// [ErrOpen] and [ErrFull]. Errors wrapped with [Stop] are
 	// never retried, whatever Retryable says.
 	Retryable func(error) bool
 
@@ -119,7 +120,7 @@ func (r Retry) retryable(err error) bool {
 	if r.Retryable != nil {
 		return r.Retryable(err)
 	}
-	return !errors.Is(err, ErrOpen)
+	return !errors.Is(err, ErrRejected)
 }
 
 // wait returns how long to wait after the given failed attempt.
