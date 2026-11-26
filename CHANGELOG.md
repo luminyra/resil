@@ -6,6 +6,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-11-26
+
 ### Added
 
 - `Retry` with exponential backoff, a delay cap, jitter, a `Retryable` filter and an `OnRetry` hook; its zero value is ready to use.
