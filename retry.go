@@ -126,12 +126,14 @@ func (r Retry) retryable(err error) bool {
 func (r Retry) wait(attempt int) time.Duration {
 	delay := float64(cmpOr(r.Delay, DefaultDelay))
 	delay *= math.Pow(cmpOr(r.Multiplier, DefaultMultiplier), float64(attempt-1))
-	if r.MaxDelay > 0 {
-		delay = min(delay, float64(r.MaxDelay))
-	}
-	delay = min(delay, math.MaxInt64)
+	limit := cmpOr(r.MaxDelay, time.Duration(math.MaxInt64))
+	delay = min(delay, float64(limit))
 	if r.Jitter > 0 {
 		delay -= delay * r.Jitter * rand.Float64()
+	}
+	// The float64 limit can round up past the exact duration.
+	if delay >= float64(limit) {
+		return limit
 	}
 	return time.Duration(delay)
 }

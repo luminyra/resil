@@ -98,6 +98,10 @@ func TestRetryWaitDoesNotOverflow(t *testing.T) {
 	if w := r.wait(100); w != math.MaxInt64 {
 		t.Fatalf("wait = %d", w)
 	}
+	r.MaxDelay = math.MaxInt64 - 1
+	if w := r.wait(100); w != r.MaxDelay {
+		t.Fatalf("wait = %d, want configured cap %d", w, r.MaxDelay)
+	}
 }
 
 func TestRetryJitterShortensWait(t *testing.T) {
