@@ -6,6 +6,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-01
+
 ### Fixed
 
 - `Bulkhead.Do` and `Bulkhead.Get` return the cause of an already ended context without running the operation, even when a slot is free.
