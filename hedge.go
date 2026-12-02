@@ -46,7 +46,10 @@ func (h Hedge) validate() error {
 
 // Do runs op, starts another call each time Delay passes without a success,
 // up to Attempts calls, and returns nil as soon as one call succeeds. The
-// other calls are then cancelled, and Do returns once they have finished. If
+// other calls are then cancelled, and Do returns once they have finished, so
+// that no goroutine outlives it and no panic is lost. op must therefore
+// return promptly when its context ends: a slow call that ignores it holds
+// Do back and cancels the latency that hedging saves. If
 // every call fails, Do returns the error of the last one to finish. When a
 // call fails while no other is running, the next one starts at once.
 //

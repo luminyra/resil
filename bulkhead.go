@@ -73,7 +73,7 @@ func NewBulkhead(cfg BulkheadConfig) (*Bulkhead, error) {
 
 // Do runs op once a slot is free and returns its error unchanged. It returns
 // [ErrFull] without calling op if no slot frees up in time, or the cause of
-// ctx if ctx ends while the call is waiting. The slot is released when op
+// ctx without calling op if ctx has ended or ends while the call is waiting. The slot is released when op
 // returns, panics or calls [runtime.Goexit].
 func (b *Bulkhead) Do(ctx context.Context, op func(context.Context) error) error {
 	_, err := b.Get(ctx, func(ctx context.Context) (struct{}, error) {
@@ -93,6 +93,9 @@ func (b *Bulkhead) Get[T any](ctx context.Context, op func(context.Context) (T, 
 }
 
 func (b *Bulkhead) acquire(ctx context.Context) error {
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
 	if b.slots.TryAcquire(1) {
 		return nil
 	}

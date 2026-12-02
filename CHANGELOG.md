@@ -6,6 +6,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- `Bulkhead.Do` and `Bulkhead.Get` return the cause of an already ended context without running the operation, even when a slot is free.
+- The `Hedge` documentation states that `Do` waits for the calls it cancels, so an operation must return promptly when its context ends.
+
 ## [0.1.0] - 2026-11-26
 
 ### Added

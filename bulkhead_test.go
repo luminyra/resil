@@ -88,6 +88,20 @@ func TestBulkheadCallerGivesUp(t *testing.T) {
 	})
 }
 
+func TestBulkheadSkipsEndedContext(t *testing.T) {
+	// A free slot does not matter once the caller has given up.
+	b := mustBulkhead(t, BulkheadConfig{MaxConcurrent: 1})
+	cause := errors.New("request gone")
+	ctx, cancel := context.WithCancelCause(t.Context())
+	cancel(cause)
+	if err := b.Do(ctx, func(context.Context) error { t.Error("op ran with an ended context"); return nil }); !errors.Is(err, cause) {
+		t.Fatalf("Do = %v, want the caller's cause", err)
+	}
+	if err := b.Do(t.Context(), func(context.Context) error { return nil }); err != nil {
+		t.Fatalf("Do after an ended context = %v, want the slot still free", err)
+	}
+}
+
 func TestBulkheadReleasesOnAbnormalExit(t *testing.T) {
 	b := mustBulkhead(t, BulkheadConfig{MaxConcurrent: 1})
 	func() {
