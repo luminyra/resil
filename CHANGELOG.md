@@ -6,6 +6,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-05
+
 ### Added
 
 - `Limiter`, a token-bucket rate limiter with `Rate`, `Per`, `Burst` and an optional `MaxWait` queue in arrival order. It fails fast with `ErrLimited` when no token would be available in time, gives the token back when a waiting caller gives up, and offers `Allow` for callers with no function to wrap.
