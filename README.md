@@ -306,7 +306,7 @@ Measured with the benchmarks in this repository (`make bench`; Go 1.27.4, linux/
 | `Limiter.Do` from 10 goroutines at once ¹ | 100 ns per call | 0 |
 | `Hedge.Do`, first call succeeds | 0.7 µs | 9 |
 
-¹ Measured on an Apple M4 (Go 1.27.3, darwin/arm64, 10 CPUs); re-run on the reference machine before release.
+¹ Measured on an Apple M4 (Go 1.27.3, darwin/arm64, 10 CPUs), not on the machine above, so compare these rows with each other rather than with the rest of the table.
 
 The figures are the overhead around an operation that returns immediately; a network call takes thousands of times longer. `FailureRate` mode reads the clock on every call, which `Failures` mode does not. A limiter reads the clock on every call too, which is most of its cost, and allocates a timer only when a call has to wait. A breaker serializes its bookkeeping through one lock, so under heavy concurrency use one breaker per dependency rather than one for everything. `Timeout` costs what `context.WithTimeout` costs, and a retry allocates its timer only when it has to wait.
 
