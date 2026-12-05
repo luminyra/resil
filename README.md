@@ -7,13 +7,14 @@
 [![Go Report Card](https://goreportcard.com/badge/github.com/luminyra/resil)](https://goreportcard.com/report/github.com/luminyra/resil)
 [![Go 1.27+](https://img.shields.io/badge/Go-1.27%2B-00ADD8?logo=go&logoColor=white)](https://go.dev/doc/devel/release)
 
-resil keeps your program working when the databases, APIs and services it calls do not: it retries calls that failed for a moment, stops calling a dependency that keeps failing, caps how many calls a slow dependency can tie up, sends a backup call when one is slow, and gives up on calls that take too long.
+resil keeps your program working when the databases, APIs and services it calls do not: it retries calls that failed for a moment, stops calling a dependency that keeps failing, caps how many calls a slow dependency can tie up, keeps calls within a rate limit, sends a backup call when one is slow, and gives up on calls that take too long.
 
-It has five building blocks, `Retry`, `Breaker`, `Bulkhead`, `Hedge` and `Timeout`, with the same two methods each, and they nest like ordinary function calls.
+It has six building blocks, `Retry`, `Breaker`, `Bulkhead`, `Limiter`, `Hedge` and `Timeout`, with the same two methods each, and they nest like ordinary function calls.
 
 - **Retries with backoff.** Exponential backoff with a cap and jitter, a zero value that is ready to use, and `Stop` for errors that another attempt cannot fix.
 - **Circuit breaking.** Open after N failures in a row or when a failure rate is reached over a sliding window; fail fast with `ErrOpen`; probe once after a cooldown.
 - **Bulkheads.** At most N calls in flight per dependency; the rest wait up to `MaxWait` in arrival order, then fail fast with `ErrFull`.
+- **Rate limits.** A token bucket with a burst, for quotas such as 100 calls a second; calls beyond it wait up to `MaxWait` in arrival order, then fail fast with `ErrLimited`.
 - **Hedged calls.** Start a backup call after `Delay`, use the first success, and cancel and wait for the rest.
 - **Timeouts that tell their own deadline apart.** A call that ran out of time matches `ErrTimeout`, so it is retried and counted as a failure, while a request the caller cancelled is neither.
 - **Plain Go.** Errors come back unchanged, every call takes a `context.Context`, and `Get` is a Go 1.27 generic method that returns your value.
@@ -30,9 +31,9 @@ It has five building blocks, `Retry`, `Breaker`, `Bulkhead`, `Hedge` and `Timeou
 
 ## When to use it
 
-resil is for code that calls something over the network: HTTP and gRPC clients, database queries, message brokers, third-party APIs. Use `Retry` when failures are usually brief, `Breaker` when a dependency can be down for a while and waiting on it would pile up requests, `Bulkhead` when a slow dependency must not take every goroutine or connection with it, `Hedge` when some replicas are occasionally slow and a duplicate read is cheap, and `Timeout` when a call can hang.
+resil is for code that calls something over the network: HTTP and gRPC clients, database queries, message brokers, third-party APIs. Use `Retry` when failures are usually brief, `Breaker` when a dependency can be down for a while and waiting on it would pile up requests, `Bulkhead` when a slow dependency must not take every goroutine or connection with it, `Limiter` when a dependency allows only so many calls per second or minute, `Hedge` when some replicas are occasionally slow and a duplicate read is cheap, and `Timeout` when a call can hang.
 
-Only retry operations that are safe to repeat: reads, and writes with an idempotency key. Do not wrap calls to code in the same process; a panic or a bug will not go away on the second attempt. If you need rate limiting as well, consider [failsafe-go](https://failsafe-go.dev), which offers more policies at the cost of a larger API.
+Only retry operations that are safe to repeat: reads, and writes with an idempotency key. Do not wrap calls to code in the same process; a panic or a bug will not go away on the second attempt. `Limiter` limits the calls your program makes; to limit the requests your server accepts per user or per IP, put a limiter per key in your HTTP middleware, or use a dedicated server-side limiter.
 
 ## Install
 
@@ -181,6 +182,24 @@ err = bulkhead.Do(ctx, func(ctx context.Context) error {
 
 `ErrFull` and `ErrOpen` both match `ErrRejected`. A rejection says nothing about the dependency, so `Retry` does not retry it by default and a `Breaker` does not count it.
 
+### Stay within a rate limit
+
+A `Limiter` lets calls start at `Rate` per `Per` (one second by default) on average, and up to `Burst` at once after a quiet period. Further calls wait up to `MaxWait` for a token, in arrival order, and are rejected with `ErrLimited` as soon as it is clear the wait would be longer; with no `MaxWait` they are rejected at once. Create one per quota and share it:
+
+```go
+limiter, err := resil.NewLimiter(resil.LimiterConfig{
+	Rate:    100,                   // 100 calls a second on average...
+	Burst:   20,                    // ...and up to 20 at once
+	MaxWait: 50 * time.Millisecond, // wait briefly for a token, then give up
+})
+
+err = limiter.Do(ctx, func(ctx context.Context) error {
+	return client.Send(ctx, msg)
+})
+```
+
+`ErrLimited` matches `ErrRejected` too. Where there is no function to wrap, such as in an HTTP handler that answers 429, `Allow` takes a token if one is free now and reports whether it did.
+
 ### Send a backup call when one is slow
 
 A `Hedge` starts another call each time `Delay` passes without a success, up to `Attempts` calls (two by default), and returns the first success. The other calls are cancelled, and `Get` returns once they have finished. Set `Delay` around the dependency's 95th percentile latency, and only hedge calls that are safe to run twice at once, such as reads:
@@ -205,13 +224,15 @@ quote, err := retry.Get(ctx, func(ctx context.Context) (Quote, error) {
 })
 ```
 
-Add a bulkhead between the retry and the breaker. Each attempt then holds a slot only while it runs, not while the retry waits, and a full bulkhead stops the retry at once:
+Add a bulkhead between the retry and the breaker. Each attempt then holds a slot only while it runs, not while the retry waits, and a full bulkhead stops the retry at once. A limiter goes right outside the bulkhead, so that every attempt takes a token and a call waiting for a token does not hold a slot:
 
 ```go
 quote, err := retry.Get(ctx, func(ctx context.Context) (Quote, error) {
-	return bulkhead.Get(ctx, func(ctx context.Context) (Quote, error) {
-		return breaker.Get(ctx, func(ctx context.Context) (Quote, error) {
-			return resil.Timeout(time.Second).Get(ctx, fetchQuote)
+	return limiter.Get(ctx, func(ctx context.Context) (Quote, error) {
+		return bulkhead.Get(ctx, func(ctx context.Context) (Quote, error) {
+			return breaker.Get(ctx, func(ctx context.Context) (Quote, error) {
+				return resil.Timeout(time.Second).Get(ctx, fetchQuote)
+			})
 		})
 	})
 })
@@ -258,9 +279,11 @@ synctest.Test(t, func(t *testing.T) {
 | Open | rejected with `ErrOpen` | Half-open, once `Cooldown` has passed |
 | Half-open | one probe runs, the rest are rejected | Closed if the probe succeeds, Open if it fails |
 
-The breaker moves from open to half-open lazily, on the next call or `State`, so it needs no background goroutine. Every state change starts a new generation, and a call that started in an earlier generation is not counted when it finishes, so a slow failure from before the breaker opened cannot reopen it after it has recovered. A panic in the operation counts as a failure and keeps propagating; a panic in `OnStateChange` or `IsFailure` propagates too but releases the call without counting it, so a half-open breaker never gets stuck. A call whose own context was cancelled or timed out is not counted at all, because it says nothing about the dependency; neither is a rejection by an inner bulkhead or breaker. The failure rate is measured over ten buckets that expire one at a time, so its memory use is fixed.
+The breaker moves from open to half-open lazily, on the next call or `State`, so it needs no background goroutine. Every state change starts a new generation, and a call that started in an earlier generation is not counted when it finishes, so a slow failure from before the breaker opened cannot reopen it after it has recovered. A panic in the operation counts as a failure and keeps propagating; a panic in `OnStateChange` or `IsFailure` propagates too but releases the call without counting it, so a half-open breaker never gets stuck. A call whose own context was cancelled or timed out is not counted at all, because it says nothing about the dependency; neither is a rejection by an inner bulkhead, limiter or breaker. The failure rate is measured over ten buckets that expire one at a time, so its memory use is fixed.
 
 **Bulkhead** is a FIFO semaphore from [conc](https://github.com/luminyra/conc) with one unit per slot. A call takes a free slot at once if no one is queued, otherwise it waits on a context bounded by `MaxWait` and by your context: when `MaxWait` passes it gets `ErrFull`, when your context ends it gets your context's cause. The slot is released when the operation returns, panics or calls `runtime.Goexit`, and the operation runs on your goroutine.
+
+**Limiter** keeps its token bucket as a single time behind one mutex: the moment the bucket will be full again, given the calls so far (the generic cell rate algorithm). Each call moves that moment one interval (`Per / Rate`) later, and may start once it is at most `Burst` intervals ahead of now; otherwise the call books its token and sleeps until it is due, so waiting calls go in the order they booked. A call whose wait would exceed `MaxWait` books nothing and gets `ErrLimited` at once, and a call whose context ends while it waits gives its token back. The arithmetic is in whole nanoseconds, so tokens never drift, and nothing runs in the background.
 
 **Hedge** runs each call on its own goroutine with a context that ends when the hedge is done, and waits for every call before it returns, so no goroutine outlives it. A call that panics cancels the others, and `Get` re-panics with a `conc.Panic` carrying the original stack once they have finished.
 
@@ -278,9 +301,14 @@ Measured with the benchmarks in this repository (`make bench`; Go 1.27.4, linux/
 | `Breaker.Get`, open (rejected) | 23 ns | 0 |
 | `Breaker.Get` from 5 goroutines at once | 121 ns per call | 0 |
 | `Bulkhead.Do`, free slot | 12 ns | 0 |
+| `Limiter.Do`, token available ¹ | 42 ns | 0 |
+| `Limiter.Do`, rejected ¹ | 42 ns | 0 |
+| `Limiter.Do` from 10 goroutines at once ¹ | 100 ns per call | 0 |
 | `Hedge.Do`, first call succeeds | 0.7 µs | 9 |
 
-The figures are the overhead around an operation that returns immediately; a network call takes thousands of times longer. `FailureRate` mode reads the clock on every call, which `Failures` mode does not. A breaker serializes its bookkeeping through one lock, so under heavy concurrency use one breaker per dependency rather than one for everything. `Timeout` costs what `context.WithTimeout` costs, and a retry allocates its timer only when it has to wait.
+¹ Measured on an Apple M4 (Go 1.27.3, darwin/arm64, 10 CPUs); re-run on the reference machine before release.
+
+The figures are the overhead around an operation that returns immediately; a network call takes thousands of times longer. `FailureRate` mode reads the clock on every call, which `Failures` mode does not. A limiter reads the clock on every call too, which is most of its cost, and allocates a timer only when a call has to wait. A breaker serializes its bookkeeping through one lock, so under heavy concurrency use one breaker per dependency rather than one for everything. `Timeout` costs what `context.WithTimeout` costs, and a retry allocates its timer only when it has to wait.
 
 ## API at a glance
 
@@ -292,9 +320,11 @@ The figures are the overhead around an operation that returns immediately; a net
 | Call through a breaker | `Breaker.Do`, `Breaker.Get`, `Breaker.State` |
 | Create a bulkhead | `NewBulkhead(BulkheadConfig)` |
 | Call through a bulkhead | `Bulkhead.Do`, `Bulkhead.Get` |
+| Create a rate limiter | `NewLimiter(LimiterConfig)` |
+| Call through a limiter | `Limiter.Do`, `Limiter.Get`, `Limiter.Allow` |
 | Hedge a slow call | `Hedge{...}.Do`, `Hedge{...}.Get` |
 | Limit a call's duration | `Timeout(d).Do`, `Timeout(d).Get` |
-| Errors to check | `ErrRejected` (matched by `ErrOpen` and `ErrFull`), `ErrTimeout` |
+| Errors to check | `ErrRejected` (matched by `ErrOpen`, `ErrFull` and `ErrLimited`), `ErrTimeout` |
 
 The [Go package reference](https://pkg.go.dev/github.com/luminyra/resil) documents the API. The programs in [`examples/`](examples) show [retries with backoff and Stop](examples/retry/main.go), [a breaker opening and recovering](examples/breaker/main.go), and [all three combined](examples/combined/main.go).
 
