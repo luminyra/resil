@@ -10,8 +10,8 @@ import (
 )
 
 // ErrRejected is matched by every error with which a building block refuses
-// to run an operation: [ErrOpen] from a [Breaker] and [ErrFull] from a
-// [Bulkhead]. A rejection says nothing about the dependency itself, so
+// to run an operation: [ErrOpen] from a [Breaker], [ErrFull] from a
+// [Bulkhead] and [ErrLimited] from a [Limiter]. A rejection says nothing about the dependency itself, so
 // [Retry] does not retry it by default and a Breaker does not count it.
 var ErrRejected = errors.New("resil: rejected")
 

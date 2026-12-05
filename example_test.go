@@ -122,6 +122,24 @@ func ExampleBreaker() {
 	// resil: breaker is open
 }
 
+func ExampleLimiter() {
+	// The API allows 2 calls a second, in bursts of up to 3.
+	limiter, err := resil.NewLimiter(resil.LimiterConfig{Rate: 2, Burst: 3})
+	if err != nil {
+		panic(err)
+	}
+	ping := func(context.Context) error { return nil }
+	for i := 1; i <= 4; i++ {
+		err := limiter.Do(context.Background(), ping)
+		fmt.Println(i, err, errors.Is(err, resil.ErrRejected))
+	}
+	// Output:
+	// 1 <nil> false
+	// 2 <nil> false
+	// 3 <nil> false
+	// 4 resil: rate limit exceeded true
+}
+
 func ExampleTimeout() {
 	slow := func(ctx context.Context) error {
 		select {
