@@ -3,6 +3,7 @@ package resil
 import (
 	"context"
 	"errors"
+	"fmt"
 	"math"
 	"testing"
 	"testing/synctest"
@@ -151,6 +152,24 @@ func TestRetryStopWrapped(t *testing.T) {
 	})
 	if calls != 1 || !errors.Is(err, errBoom) {
 		t.Fatalf("got %v after %d calls", err, calls)
+	}
+}
+
+func TestIsStop(t *testing.T) {
+	for _, tt := range []struct {
+		err  error
+		want bool
+	}{
+		{nil, false},
+		{errBoom, false},
+		{ErrRejected, false},
+		{Stop(errBoom), true},
+		{fmt.Errorf("order: %w", Stop(errBoom)), true},
+		{errors.Join(ErrOpen, Stop(errBoom)), true},
+	} {
+		if got := IsStop(tt.err); got != tt.want {
+			t.Errorf("IsStop(%v) = %t, want %t", tt.err, got, tt.want)
+		}
 	}
 }
 

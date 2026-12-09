@@ -6,6 +6,17 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+Planned version: v0.3.0.
+
+### Changed
+
+- Use `fp` for the failure-rate window internally. The public API and behavior are unchanged.
+
+### Added
+
+- `Retry.Backoff` returns the delay after a failed attempt for external retry schedulers.
+- `IsStop` detects errors marked with `Stop`, including wrapped and joined errors.
+
 ## [0.2.0] - 2026-12-05
 
 ### Added
