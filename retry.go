@@ -80,7 +80,7 @@ func (r Retry) Get[T any](ctx context.Context, op func(context.Context) (T, erro
 		if err == nil || attempt >= attempts || ctx.Err() != nil || !r.retryable(err) {
 			return value, err
 		}
-		wait := r.wait(attempt)
+		wait := r.Backoff(attempt)
 		if r.OnRetry != nil {
 			r.OnRetry(attempt, err, wait)
 		}
@@ -114,7 +114,7 @@ func (r Retry) validate() error {
 }
 
 func (r Retry) retryable(err error) bool {
-	if _, ok := errors.AsType[*stopError](err); ok {
+	if IsStop(err) {
 		return false
 	}
 	if r.Retryable != nil {
@@ -123,7 +123,14 @@ func (r Retry) retryable(err error) bool {
 	return !errors.Is(err, ErrRejected)
 }
 
-// wait returns how long to wait after the given failed attempt.
+// Backoff returns the delay after the given failed attempt, counting from one.
+// Attempts below one use the first delay. The calculation uses Delay, MaxDelay,
+// Multiplier and Jitter and does not run an operation or wait.
+func (r Retry) Backoff(attempt int) time.Duration {
+	return r.wait(max(1, attempt))
+}
+
+// wait computes the delay for a positive attempt number.
 func (r Retry) wait(attempt int) time.Duration {
 	delay := float64(cmpOr(r.Delay, DefaultDelay))
 	delay *= math.Pow(cmpOr(r.Multiplier, DefaultMultiplier), float64(attempt-1))
@@ -186,6 +193,12 @@ func Stop(err error) error {
 		return nil
 	}
 	return &stopError{err: err}
+}
+
+// IsStop reports whether err or any error it wraps was marked with [Stop].
+func IsStop(err error) bool {
+	_, ok := errors.AsType[*stopError](err)
+	return ok
 }
 
 type stopError struct{ err error }

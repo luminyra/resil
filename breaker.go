@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"sync"
 	"time"
+
+	"github.com/luminyra/fp"
 )
 
 // Default values used by [BreakerConfig] for fields left at zero.
@@ -336,8 +338,8 @@ const bucketCount = 10
 type window struct {
 	width   time.Duration
 	buckets [bucketCount]struct{ total, failed int }
-	head    int       // index of the bucket for the current period
-	start   time.Time // when the head bucket's period began
+	head    int                  // index of the bucket for the current period
+	start   fp.Option[time.Time] // when the head bucket's period began
 	total   int
 	failed  int
 }
@@ -361,17 +363,18 @@ func (w *window) add(now time.Time, failed bool) (total, failures int) {
 
 // rotate expires the buckets whose period ended before now.
 func (w *window) rotate(now time.Time) {
-	if w.start.IsZero() {
-		w.start = now
+	start, ok := w.start.Get()
+	if !ok {
+		w.start = fp.Some(now)
 		return
 	}
-	elapsed := now.Sub(w.start) / w.width
+	elapsed := now.Sub(start) / w.width
 	if elapsed <= 0 {
 		return
 	}
 	if elapsed >= bucketCount {
 		w.reset()
-		w.start = now
+		w.start = fp.Some(now)
 		return
 	}
 	for range elapsed {
@@ -381,7 +384,7 @@ func (w *window) rotate(now time.Time) {
 		w.failed -= b.failed
 		*b = struct{ total, failed int }{}
 	}
-	w.start = w.start.Add(elapsed * w.width)
+	w.start = fp.Some(start.Add(elapsed * w.width))
 }
 
 func (w *window) reset() {
