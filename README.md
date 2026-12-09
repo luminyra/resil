@@ -41,11 +41,11 @@ Only retry operations that are safe to repeat: reads, and writes with an idempot
 go get github.com/luminyra/resil
 ```
 
-resil requires Go 1.27 or later. Its only dependency is [conc](https://github.com/luminyra/conc), another Luminyra library with no dependencies.
+resil requires Go 1.27 or later. It uses the standard library and the Luminyra foundation libraries `conc` and `fp`.
 
 ## Getting started
 
-The program below calls a service that fails twice before it answers. Copy it into `main.go` and run it with `go run .`:
+The program below looks up a product price from a service that fails twice before it answers. Copy it into `main.go` and run it with `go run .`:
 
 ```go
 package main
@@ -110,7 +110,7 @@ A 404 or a validation error will fail the same way every time. Return it wrapped
 
 ```go
 if resp.StatusCode == http.StatusNotFound {
-	return User{}, resil.Stop(ErrNotFound)
+	return Order{}, resil.Stop(ErrNotFound)
 }
 ```
 
@@ -163,8 +163,8 @@ resil.BreakerConfig{
 `Timeout` gives the call a context that ends after the duration. The difference from `context.WithTimeout` is the error: when the timeout fires, the error matches `resil.ErrTimeout`, while a cancellation by your caller comes back untouched.
 
 ```go
-user, err := resil.Timeout(2*time.Second).Get(ctx, func(ctx context.Context) (User, error) {
-	return client.FetchUser(ctx, id)
+order, err := resil.Timeout(2*time.Second).Get(ctx, func(ctx context.Context) (Order, error) {
+	return client.FetchOrder(ctx, id)
 })
 ```
 
@@ -205,8 +205,8 @@ err = limiter.Do(ctx, func(ctx context.Context) error {
 A `Hedge` starts another call each time `Delay` passes without a success, up to `Attempts` calls (two by default), and returns the first success. The other calls are cancelled, and `Get` returns once they have finished. Set `Delay` around the dependency's 95th percentile latency, and only hedge calls that are safe to run twice at once, such as reads:
 
 ```go
-user, err := resil.Hedge{Delay: 80 * time.Millisecond}.Get(ctx, func(ctx context.Context) (User, error) {
-	return client.FetchUser(ctx, id)
+order, err := resil.Hedge{Delay: 80 * time.Millisecond}.Get(ctx, func(ctx context.Context) (Order, error) {
+	return client.FetchOrder(ctx, id)
 })
 ```
 
@@ -214,7 +214,7 @@ When a call fails while no other is running, the next one starts at once; when e
 
 ### Combine them
 
-Nest them as closures. A retry around a breaker around a timeout gives each attempt its own deadline, counts slow attempts as failures, and stops retrying the moment the breaker opens:
+To request a shipping quote, nest the calls as closures. A retry around a breaker around a timeout gives each attempt its own deadline, counts slow attempts as failures, and stops retrying the moment the breaker opens:
 
 ```go
 quote, err := retry.Get(ctx, func(ctx context.Context) (Quote, error) {
@@ -326,7 +326,7 @@ The figures are the overhead around an operation that returns immediately; a net
 | Limit a call's duration | `Timeout(d).Do`, `Timeout(d).Get` |
 | Errors to check | `ErrRejected` (matched by `ErrOpen`, `ErrFull` and `ErrLimited`), `ErrTimeout` |
 
-The [Go package reference](https://pkg.go.dev/github.com/luminyra/resil) documents the API. The programs in [`examples/`](examples) show [retries with backoff and Stop](examples/retry/main.go), [a breaker opening and recovering](examples/breaker/main.go), and [all three combined](examples/combined/main.go).
+The [Go package reference](https://pkg.go.dev/github.com/luminyra/resil) documents the API. Run the [package examples](example_test.go) with `make examples` to try order lookup retries, payment gateway recovery and shipping quotes.
 
 ## Versioning
 
