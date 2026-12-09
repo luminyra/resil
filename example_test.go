@@ -11,28 +11,53 @@ import (
 )
 
 func Example() {
-	breaker, err := resil.NewBreaker(resil.BreakerConfig{Failures: 3, Cooldown: 10 * time.Second})
+	type Quote struct{ Price float64 }
+
+	// The shipment service hangs on the first call, fails on the second and answers
+	// on the third.
+	calls := 0
+	fetchQuote := func(ctx context.Context) (Quote, error) {
+		calls++
+		switch calls {
+		case 1:
+			<-ctx.Done() // hangs until the timeout
+			return Quote{}, ctx.Err()
+		case 2:
+			return Quote{}, errors.New("502 bad gateway")
+		default:
+			return Quote{Price: 101.5}, nil
+		}
+	}
+
+	breaker, err := resil.NewBreaker(resil.BreakerConfig{
+		FailureRate: 0.5,              // open when half the calls fail...
+		Window:      time.Minute,      // ...over the last minute...
+		MinRequests: 20,               // ...once there are 20 of them
+		Cooldown:    10 * time.Second, // then probe again after 10s
+	})
 	if err != nil {
 		panic(err)
 	}
-	retry := resil.Retry{Attempts: 3, Delay: time.Millisecond}
-
-	calls := 0
-	fetch := func(ctx context.Context) (string, error) {
-		calls++
-		if calls < 3 {
-			return "", errors.New("connection reset")
-		}
-		return "alice", nil
+	retry := resil.Retry{
+		Attempts: 4,
+		Delay:    20 * time.Millisecond,
+		OnRetry: func(attempt int, err error, _ time.Duration) {
+			fmt.Printf("attempt %d timed out: %v\n", attempt, errors.Is(err, resil.ErrTimeout))
+		},
 	}
+	timeout := resil.Timeout(100 * time.Millisecond)
 
-	name, err := retry.Get(context.Background(), func(ctx context.Context) (string, error) {
-		return breaker.Get(ctx, func(ctx context.Context) (string, error) {
-			return resil.Timeout(time.Second).Get(ctx, fetch)
+	quote, err := retry.Get(context.Background(), func(ctx context.Context) (Quote, error) {
+		return breaker.Get(ctx, func(ctx context.Context) (Quote, error) {
+			return timeout.Get(ctx, fetchQuote)
 		})
 	})
-	fmt.Println(name, err, calls)
-	// Output: alice <nil> 3
+	fmt.Printf("shipping quote=%+v err=%v breaker=%s\n", quote, err, breaker.State())
+
+	// Output:
+	// attempt 1 timed out: true
+	// attempt 2 timed out: false
+	// shipping quote={Price:101.5} err=<nil> breaker=closed
 }
 
 func ExampleBulkhead() {
@@ -58,48 +83,48 @@ func ExampleBulkhead() {
 func ExampleHedge() {
 	var calls atomic.Int32 // calls run concurrently
 	fetch := func(ctx context.Context) (string, error) {
-		if calls.Add(1) == 1 { // the first replica is slow
-			select {
-			case <-time.After(time.Second):
-				return "slow replica", nil
-			case <-ctx.Done():
-				return "", ctx.Err()
-			}
+		if calls.Add(1) == 1 { // The slower inventory replica waits for cancellation.
+			<-ctx.Done()
+			return "", ctx.Err()
 		}
-		return "fast replica", nil
+		return "SKU-TEA in stock", nil
 	}
 	answer, err := resil.Hedge{Delay: 10 * time.Millisecond}.Get(context.Background(), fetch)
 	fmt.Println(answer, err)
-	// Output: fast replica <nil>
+	// Output: SKU-TEA in stock <nil>
 }
 
 func ExampleRetry() {
-	attempt := 0
-	err := resil.Retry{Attempts: 4, Delay: time.Millisecond}.Do(context.Background(), func(context.Context) error {
-		attempt++
-		fmt.Println("attempt", attempt)
-		if attempt < 3 {
-			return errors.New("unavailable")
+	retry := resil.Retry{
+		Attempts: 4, Delay: time.Millisecond, Jitter: 0.2,
+		OnRetry: func(attempt int, err error, _ time.Duration) {
+			fmt.Println("retry order lookup after attempt", attempt, err)
+		},
+	}
+	attempts := 0
+	order, err := retry.Get(context.Background(), func(context.Context) (string, error) {
+		attempts++
+		if attempts < 3 {
+			return "", errors.New("503 service unavailable")
 		}
-		return nil
+		return "order 42: 3 items", nil
 	})
-	fmt.Println(err)
+	fmt.Println(order, err)
 	// Output:
-	// attempt 1
-	// attempt 2
-	// attempt 3
-	// <nil>
+	// retry order lookup after attempt 1 503 service unavailable
+	// retry order lookup after attempt 2 503 service unavailable
+	// order 42: 3 items <nil>
 }
 
 func ExampleStop() {
-	errNotFound := errors.New("not found")
+	errNotFound := errors.New("order not found")
 	attempts := 0
 	err := resil.Retry{}.Do(context.Background(), func(context.Context) error {
 		attempts++
 		return resil.Stop(errNotFound) // retrying cannot help
 	})
 	fmt.Println(attempts, err, errors.Is(err, errNotFound))
-	// Output: 1 not found true
+	// Output: 1 order not found true
 }
 
 func ExampleBreaker() {
@@ -109,28 +134,28 @@ func ExampleBreaker() {
 			fmt.Println("breaker:", from, "→", to)
 		},
 	})
-	down := func(context.Context) error { return errors.New("connection refused") }
+	down := func(context.Context) error { return errors.New("payments: connection refused") }
 
 	for range 3 {
 		err := breaker.Do(context.Background(), down)
 		fmt.Println(err)
 	}
 	// Output:
-	// connection refused
+	// payments: connection refused
 	// breaker: closed → open
-	// connection refused
+	// payments: connection refused
 	// resil: breaker is open
 }
 
 func ExampleLimiter() {
-	// The API allows 2 calls a second, in bursts of up to 3.
-	limiter, err := resil.NewLimiter(resil.LimiterConfig{Rate: 2, Burst: 3})
+	// The payment gateway allows 2 calls a minute, in bursts of up to 3.
+	limiter, err := resil.NewLimiter(resil.LimiterConfig{Rate: 2, Per: time.Minute, Burst: 3})
 	if err != nil {
 		panic(err)
 	}
-	ping := func(context.Context) error { return nil }
+	charge := func(context.Context) error { return nil }
 	for i := 1; i <= 4; i++ {
-		err := limiter.Do(context.Background(), ping)
+		err := limiter.Do(context.Background(), charge)
 		fmt.Println(i, err, errors.Is(err, resil.ErrRejected))
 	}
 	// Output:
@@ -152,4 +177,25 @@ func ExampleTimeout() {
 	err := resil.Timeout(10*time.Millisecond).Do(context.Background(), slow)
 	fmt.Println(errors.Is(err, resil.ErrTimeout))
 	// Output: true
+}
+
+func ExampleBreaker_recovery() {
+	const cooldown = 10 * time.Millisecond
+	breaker, err := resil.NewBreaker(resil.BreakerConfig{
+		Failures: 1, Cooldown: cooldown,
+		OnStateChange: func(from, to resil.State) { fmt.Println(from, "→", to) },
+	})
+	if err != nil {
+		panic(err)
+	}
+	ctx := context.Background()
+	fmt.Println(breaker.Do(ctx, func(context.Context) error { return errors.New("payments unavailable") }))
+	time.Sleep(cooldown)
+	fmt.Println(breaker.Do(ctx, func(context.Context) error { return nil }))
+	// Output:
+	// closed → open
+	// payments unavailable
+	// open → half-open
+	// half-open → closed
+	// <nil>
 }
