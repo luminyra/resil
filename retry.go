@@ -70,7 +70,7 @@ func (r Retry) Do(ctx context.Context, op func(context.Context) error) error {
 // Get is like [Retry.Do] for operations that return a value. It returns the
 // value and error of op's last attempt.
 func (r Retry) Get[T any](ctx context.Context, op func(context.Context) (T, error)) (T, error) {
-	if err := r.validate(); err != nil {
+	if err := r.Validate(); err != nil {
 		var zero T
 		return zero, err
 	}
@@ -90,7 +90,9 @@ func (r Retry) Get[T any](ctx context.Context, op func(context.Context) (T, erro
 	}
 }
 
-func (r Retry) validate() error {
+// Validate reports invalid Retry settings without running an operation.
+// A zero Retry is valid and uses the default settings.
+func (r Retry) Validate() error {
 	var errs []error
 	if r.Attempts < 0 {
 		errs = append(errs, fmt.Errorf("attempts must not be negative, got %d", r.Attempts))

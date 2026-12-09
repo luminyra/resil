@@ -297,3 +297,21 @@ func BenchmarkRetryFirstAttemptSucceeds(b *testing.B) {
 		r.Get(ctx, op)
 	}
 }
+
+func TestRetryValidate(t *testing.T) {
+	if err := (Retry{}).Validate(); err != nil {
+		t.Fatal(err)
+	}
+	retry := Retry{Attempts: -1, Multiplier: 0.5}
+	want := retry.Validate()
+	if want == nil {
+		t.Fatal("invalid settings accepted")
+	}
+	err := retry.Do(t.Context(), func(context.Context) error {
+		t.Fatal("invalid retry ran an operation")
+		return nil
+	})
+	if err == nil || err.Error() != want.Error() {
+		t.Fatalf("Do error = %v, want %v", err, want)
+	}
+}
