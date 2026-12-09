@@ -6,6 +6,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+Planned version: v0.3.1.
+
+### Added
+
+- `Retry.Validate` checks retry settings before an operation is run.
+
 ## [0.3.0] - 2026-12-09
 
 ### Changed
