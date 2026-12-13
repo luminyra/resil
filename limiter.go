@@ -1,6 +1,7 @@
 package resil
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -89,8 +90,8 @@ type rate struct {
 }
 
 func newRate(cfg LimiterConfig) rate {
-	interval := max(time.Duration(math.Round(float64(cmpOr(cfg.Per, time.Second))/cfg.Rate)), 1)
-	burst := time.Duration(cmpOr(cfg.Burst, 1))
+	interval := max(time.Duration(math.Round(float64(cmp.Or(cfg.Per, time.Second))/cfg.Rate)), 1)
+	burst := time.Duration(cmp.Or(cfg.Burst, 1))
 	limit := time.Duration(math.MaxInt64)
 	if burst <= limit/interval {
 		limit = interval * burst

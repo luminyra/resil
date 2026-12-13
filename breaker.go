@@ -1,6 +1,7 @@
 package resil
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -153,14 +154,14 @@ func NewBreaker(cfg BreakerConfig) (*Breaker, error) {
 		failures:      cfg.Failures,
 		rate:          cfg.FailureRate,
 		minRequests:   cfg.MinRequests,
-		cooldown:      cmpOr(cfg.Cooldown, DefaultCooldown),
+		cooldown:      cmp.Or(cfg.Cooldown, DefaultCooldown),
 		isFailure:     cfg.IsFailure,
 		onStateChange: cfg.OnStateChange,
 	}
 	if b.rate > 0 {
 		b.window = newWindow(cfg.Window)
 	} else {
-		b.failures = cmpOr(b.failures, DefaultFailures)
+		b.failures = cmp.Or(b.failures, DefaultFailures)
 	}
 	return b, nil
 }

@@ -1,6 +1,7 @@
 package resil
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -74,7 +75,7 @@ func (r Retry) Get[T any](ctx context.Context, op func(context.Context) (T, erro
 		var zero T
 		return zero, err
 	}
-	attempts := cmpOr(r.Attempts, DefaultAttempts)
+	attempts := cmp.Or(r.Attempts, DefaultAttempts)
 	for attempt := 1; ; attempt++ {
 		value, err := op(ctx)
 		if err == nil || attempt >= attempts || ctx.Err() != nil || !r.retryable(err) {
@@ -134,9 +135,9 @@ func (r Retry) Backoff(attempt int) time.Duration {
 
 // wait computes the delay for a positive attempt number.
 func (r Retry) wait(attempt int) time.Duration {
-	delay := float64(cmpOr(r.Delay, DefaultDelay))
-	delay *= math.Pow(cmpOr(r.Multiplier, DefaultMultiplier), float64(attempt-1))
-	limit := cmpOr(r.MaxDelay, time.Duration(math.MaxInt64))
+	delay := float64(cmp.Or(r.Delay, DefaultDelay))
+	delay *= math.Pow(cmp.Or(r.Multiplier, DefaultMultiplier), float64(attempt-1))
+	limit := cmp.Or(r.MaxDelay, time.Duration(math.MaxInt64))
 	delay = min(delay, float64(limit))
 	if r.Jitter > 0 {
 		delay -= delay * r.Jitter * rand.Float64()
@@ -160,15 +161,6 @@ func sleep(ctx context.Context, d time.Duration) error {
 	case <-ctx.Done():
 		return ctx.Err()
 	}
-}
-
-// cmpOr returns v, or def when v is zero.
-func cmpOr[T comparable](v, def T) T {
-	var zero T
-	if v == zero {
-		return def
-	}
-	return v
 }
 
 // interruptedError reports that ctx ended while waiting for the next attempt.

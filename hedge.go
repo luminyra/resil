@@ -1,6 +1,7 @@
 package resil
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -79,7 +80,7 @@ func (h Hedge) Get[T any](ctx context.Context, op func(context.Context) (T, erro
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	limit := cmpOr(h.Attempts, DefaultHedgeAttempts)
+	limit := cmp.Or(h.Attempts, DefaultHedgeAttempts)
 	results := make(chan outcome, limit) // calls never block on sending
 	started, running := 0, 0
 	start := func() {
