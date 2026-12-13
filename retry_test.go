@@ -95,7 +95,7 @@ func TestRetryWaits(t *testing.T) {
 }
 
 func TestRetryWaitDoesNotOverflow(t *testing.T) {
-	r := Retry{Delay: time.Hour, Multiplier: 10}
+	r := Retry{Delay: time.Hour, Multiplier: 10, MaxDelay: NoMaxDelay}
 	if w := r.wait(100); w != math.MaxInt64 {
 		t.Fatalf("wait = %d", w)
 	}
@@ -261,6 +261,26 @@ func TestRetryInterruptedByCause(t *testing.T) {
 			t.Fatalf("err = %q, want %q", err, want)
 		}
 	})
+}
+
+func TestRetryDefaultMaxDelay(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		retry Retry
+		want  time.Duration
+	}{
+		{"zero", Retry{}, DefaultMaxDelay},
+		{"long delay", Retry{Delay: time.Minute}, time.Minute},
+		{"explicit", Retry{MaxDelay: time.Second}, time.Second},
+		{"no cap", Retry{MaxDelay: NoMaxDelay}, 100 * time.Millisecond << 29},
+	} {
+		if got := tc.retry.Backoff(30); got != tc.want {
+			t.Errorf("%s: Backoff(30) = %s, want %s", tc.name, got, tc.want)
+		}
+	}
+	if got := (Retry{}).Backoff(2); got != 200*time.Millisecond {
+		t.Errorf("Backoff(2) = %s, want 200ms below the cap", got)
+	}
 }
 
 func TestRetryZeroWaitChecksContext(t *testing.T) {

@@ -15,7 +15,12 @@ const (
 	DefaultAttempts   = 3
 	DefaultDelay      = 100 * time.Millisecond
 	DefaultMultiplier = 2.0
+	DefaultMaxDelay   = 30 * time.Second
 )
+
+// NoMaxDelay, as Retry.MaxDelay, lets the wait between attempts grow without
+// a cap.
+const NoMaxDelay = time.Duration(math.MaxInt64)
 
 // Retry runs an operation again when it fails, waiting longer before each new
 // attempt. The zero value is ready to use: three attempts, waiting 100ms and
@@ -29,7 +34,10 @@ type Retry struct {
 	// Delay is the wait before the first retry. Zero means DefaultDelay.
 	Delay time.Duration
 
-	// MaxDelay caps the wait between attempts. Zero means no cap.
+	// MaxDelay caps the wait between attempts. Zero means DefaultMaxDelay,
+	// or Delay if that is longer, so that a zero Retry used with many
+	// attempts, or asked for a late [Retry.Backoff], does not wait for hours.
+	// Set it to NoMaxDelay for no cap.
 	MaxDelay time.Duration
 
 	// Multiplier grows the wait after each retry: Delay, Delay*Multiplier,
@@ -146,7 +154,10 @@ func (r Retry) Backoff(attempt int) time.Duration {
 func (r Retry) wait(attempt int) time.Duration {
 	delay := float64(cmp.Or(r.Delay, DefaultDelay))
 	delay *= math.Pow(cmp.Or(r.Multiplier, DefaultMultiplier), float64(attempt-1))
-	limit := cmp.Or(r.MaxDelay, time.Duration(math.MaxInt64))
+	limit := r.MaxDelay
+	if limit == 0 {
+		limit = max(DefaultMaxDelay, cmp.Or(r.Delay, DefaultDelay))
+	}
 	delay = min(delay, float64(limit))
 	if r.Jitter > 0 {
 		delay -= delay * r.Jitter * rand.Float64()

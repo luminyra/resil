@@ -11,10 +11,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `LimiterConfig` reads and writes a text form, `60/1m burst=30 wait=100ms`, for configuration files and environment variables, and prints in it. Its `Validate` reports each bad setting, so github.com/luminyra/conf rejects a bad limit when it loads the configuration.
 - `KeyedLimiter` gives each key, such as a client address or an account, its own token bucket, for limiting the requests a server accepts per caller. It remembers a bounded number of keys, forgetting refilled buckets first.
 - `Hedge.Retryable` decides which failures are worth another call, like `Retry.Retryable`.
+- `DefaultMaxDelay` (30 seconds) and `NoMaxDelay` for `Retry.MaxDelay`.
 - `BreakerConfig.Validate`, `BulkheadConfig.Validate` and `Hedge.Validate` check settings without creating the building block, like `Retry.Validate`.
 
 ### Changed
 
+- **Behavior change:** a `Retry` with `MaxDelay` left at zero now caps each wait at `DefaultMaxDelay` (30 seconds), or at `Delay` if that is longer, instead of letting it grow without bound. This matters to callers that use many attempts or compute `Retry.Backoff` for a growing attempt count, such as a loop that retries forever. Set `MaxDelay: resil.NoMaxDelay` to keep the old behavior.
 - **Behavior change:** `Hedge` no longer starts the next call at once after a failure wrapped with `Stop` or matching `ErrRejected` (such as `ErrOpen` from a breaker inside the hedge); it cancels the other calls and returns that error. `Hedge.Retryable` changes which errors end the hedge.
 - `Retry.Do` and `Retry.Get` return the cause of an already ended context without running the operation, like `Limiter` and `Bulkhead`.
 

@@ -122,7 +122,7 @@ resil.Retry{Retryable: func(err error) bool { return !errors.Is(err, sql.ErrNoRo
 
 ### Spread out retries from many clients
 
-When a service restarts, every client that was talking to it fails at once, and would retry at once too. `Jitter` shortens each wait by a random fraction, and `MaxDelay` caps how long a wait can grow:
+When a service restarts, every client that was talking to it fails at once, and would retry at once too. `Jitter` shortens each wait by a random fraction, and `MaxDelay` caps how long a wait can grow (30 seconds when left at zero; `resil.NoMaxDelay` removes the cap):
 
 ```go
 resil.Retry{Attempts: 8, Delay: 100 * time.Millisecond, MaxDelay: 5 * time.Second, Jitter: 0.5}
@@ -300,7 +300,7 @@ synctest.Test(t, func(t *testing.T) {
 
 ## How it works
 
-**Retry** calls the operation on your goroutine. After a failure it checks, in order: was the error wrapped with `Stop`, are there attempts left, has your context ended, and does `Retryable` (by default: anything but a rejection matching `ErrRejected`) accept the error. It then waits `Delay × Multiplierⁿ⁻¹`, capped by `MaxDelay` and shortened by `Jitter`, on a timer that your context can interrupt. If the context ends during a wait, the returned error matches the context's error, its cause and the last failure. A context that has already ended returns its cause without running the operation.
+**Retry** calls the operation on your goroutine. After a failure it checks, in order: was the error wrapped with `Stop`, are there attempts left, has your context ended, and does `Retryable` (by default: anything but a rejection matching `ErrRejected`) accept the error. It then waits `Delay × Multiplierⁿ⁻¹`, capped by `MaxDelay` (by default 30 seconds, or `Delay` if longer) and shortened by `Jitter`, on a timer that your context can interrupt. If the context ends during a wait, the returned error matches the context's error, its cause and the last failure. A context that has already ended returns its cause without running the operation.
 
 **Breaker** is a state machine behind one mutex:
 
