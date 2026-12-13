@@ -19,6 +19,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Behavior change:** a `Retry` with `MaxDelay` left at zero now caps each wait at `DefaultMaxDelay` (30 seconds), or at `Delay` if that is longer, instead of letting it grow without bound. This matters to callers that use many attempts or compute `Retry.Backoff` for a growing attempt count, such as a loop that retries forever. Set `MaxDelay: resil.NoMaxDelay` to keep the old behavior.
 - **Behavior change:** `Hedge` no longer starts the next call at once after a failure wrapped with `Stop` or matching `ErrRejected` (such as `ErrOpen` from a breaker inside the hedge); it cancels the other calls and returns that error. `Hedge.Retryable` changes which errors end the hedge.
 - `Retry.Do` and `Retry.Get` return the cause of an already ended context without running the operation, like `Limiter` and `Bulkhead`.
+- `Limiter` and `KeyedLimiter` reject a call with `ErrLimited` at once, booking nothing, when the wait for its token would outlast its context's deadline, so a call that cannot succeed no longer delays the calls behind it.
+- `LimiterConfig.Validate` rejects a bucket that takes more than about 73 years to refill (`Per / Rate × Burst`), such as from a mistyped rate, which overflowed the nanosecond arithmetic and stopped limiting.
 
 ### Fixed
 

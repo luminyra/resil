@@ -33,8 +33,10 @@ type LimiterConfig struct {
 
 	// MaxWait is how long a call may wait for a token before it is rejected
 	// with ErrLimited. Waiting calls get tokens in arrival order, and a call
-	// whose wait would exceed MaxWait is rejected at once rather than after
-	// waiting. Zero rejects a call at once when the bucket is empty.
+	// whose wait would exceed MaxWait, or end after its context's deadline,
+	// is rejected at once rather than after waiting, so that it does not
+	// hold back the calls behind it. Zero rejects a call at once when the
+	// bucket is empty.
 	MaxWait time.Duration
 }
 
@@ -55,8 +57,20 @@ func (cfg LimiterConfig) Validate() error {
 	if cfg.MaxWait < 0 {
 		errs = append(errs, fmt.Errorf("max wait must not be negative, got %s", cfg.MaxWait))
 	}
+	if len(errs) == 0 {
+		// The bucket arithmetic is in nanoseconds; a bucket that takes
+		// centuries to refill, such as from a mistyped rate, would overflow.
+		refill := float64(cmp.Or(cfg.Per, time.Second)) / cfg.Rate * float64(max(cfg.Burst, 1))
+		if refill > float64(maxRefill) {
+			errs = append(errs, fmt.Errorf("per / rate × burst, the time to refill the bucket, must be at most %s", maxRefill))
+		}
+	}
 	return errors.Join(errs...)
 }
+
+// maxRefill is the longest time a bucket may take to refill, about 73 years:
+// a quarter of the longest Duration, which leaves room for MaxWait.
+const maxRefill = time.Duration(math.MaxInt64 / 4)
 
 // validate wraps Validate's error for the constructors.
 func (cfg LimiterConfig) validate() error {
@@ -132,7 +146,7 @@ func NewLimiter(cfg LimiterConfig) (*Limiter, error) {
 
 // Do runs op once a token is available and returns its error unchanged. It
 // returns [ErrLimited] without calling op if no token would be available
-// within MaxWait, or the cause of ctx without calling op if ctx has ended or
+// within MaxWait or before ctx's deadline, or the cause of ctx without calling op if ctx has ended or
 // ends while the call is waiting; a call that gives up returns its token.
 func (l *Limiter) Do(ctx context.Context, op func(context.Context) error) error {
 	_, err := l.Get(ctx, func(ctx context.Context) (struct{}, error) {
@@ -163,7 +177,7 @@ func (l *Limiter) wait(ctx context.Context) error {
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
 	}
-	d, ok := l.reserve(l.maxWait)
+	d, ok := l.reserve(waitLimit(ctx, l.maxWait))
 	if !ok {
 		return ErrLimited
 	}
@@ -179,6 +193,19 @@ func (l *Limiter) wait(ctx context.Context) error {
 		l.refund()
 		return context.Cause(ctx)
 	}
+}
+
+// waitLimit returns how long a call may wait for a token: maxWait, or less
+// if ctx has a deadline sooner. A call that would wait past its deadline
+// books nothing, so it does not delay the calls behind it.
+func waitLimit(ctx context.Context, maxWait time.Duration) time.Duration {
+	if maxWait == 0 {
+		return 0
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		return min(maxWait, max(time.Until(deadline), 0))
+	}
+	return maxWait
 }
 
 // reserve books the next token and returns how long the caller must wait

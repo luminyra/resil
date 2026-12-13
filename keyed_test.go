@@ -90,9 +90,10 @@ func TestKeyedLimiterDoWaitsAndRefunds(t *testing.T) {
 		if waited := time.Since(start); waited != time.Second {
 			t.Fatalf("second call waited %v, want 1s", waited)
 		}
-		ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		if err := k.Do(ctx, "a", func(context.Context) error { return nil }); !errors.Is(err, context.DeadlineExceeded) {
+		time.AfterFunc(500*time.Millisecond, cancel)
+		if err := k.Do(ctx, "a", func(context.Context) error { return nil }); !errors.Is(err, context.Canceled) {
 			t.Fatalf("got %v, want the context's error", err)
 		}
 		// The abandoned call gave its token back: the next one is due 1s
@@ -121,6 +122,22 @@ func TestKeyedLimiterRefundAfterForget(t *testing.T) {
 	if len(k.buckets) != 0 {
 		t.Fatal("refund created a bucket")
 	}
+}
+
+func TestKeyedLimiterRejectsWaitPastDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		k := mustKeyed(t, LimiterConfig{Rate: 1, MaxWait: time.Minute}, 10)
+		k.Allow("a")
+		ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+		defer cancel()
+		if err := k.Do(ctx, "a", func(context.Context) error { t.Error("op ran"); return nil }); !errors.Is(err, ErrLimited) {
+			t.Fatalf("Do = %v, want ErrLimited at once", err)
+		}
+		time.Sleep(time.Second)
+		if !k.Allow("a") {
+			t.Fatal("no token at 1s: the call that could not wait kept a reservation")
+		}
+	})
 }
 
 func TestKeyedLimiterConfigValidation(t *testing.T) {

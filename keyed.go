@@ -76,7 +76,7 @@ func (k *KeyedLimiter) wait(ctx context.Context, key string) error {
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
 	}
-	d, ok := k.reserve(key, k.maxWait)
+	d, ok := k.reserve(key, waitLimit(ctx, k.maxWait))
 	if !ok {
 		return ErrLimited
 	}

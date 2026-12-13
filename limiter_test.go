@@ -133,6 +133,41 @@ func TestLimiterCallerGivesUpReturnsToken(t *testing.T) {
 	})
 }
 
+func TestLimiterRejectsWaitPastDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := mustLimiter(t, LimiterConfig{Rate: 1, MaxWait: time.Minute})
+		l.Allow()
+		ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+		defer cancel()
+		start := time.Now()
+		if err := l.Do(ctx, func(context.Context) error { t.Error("op ran"); return nil }); !errors.Is(err, ErrLimited) || time.Since(start) != 0 {
+			t.Fatalf("Do = %v after %s, want ErrLimited at once", err, time.Since(start))
+		}
+		// The rejected call booked nothing: the next token is still due at 1s.
+		time.Sleep(time.Second)
+		if !l.Allow() {
+			t.Fatal("no token at 1s: the call that could not wait kept a reservation")
+		}
+		// A deadline far enough away lets the call wait.
+		ctx, cancel = context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		if err := l.Do(ctx, func(context.Context) error { return nil }); err != nil || time.Since(start) != 2*time.Second {
+			t.Fatalf("Do = %v after %s, want nil after waiting 1s", err, time.Since(start))
+		}
+	})
+}
+
+func TestLimiterTinyRate(t *testing.T) {
+	for _, cfg := range []LimiterConfig{{Rate: 1e-12}, {Rate: 1, Per: time.Hour, Burst: math.MaxInt}} {
+		if _, err := NewLimiter(cfg); err == nil || !strings.Contains(err.Error(), "refill") {
+			t.Errorf("NewLimiter(%+v) = %v, want a refill error", cfg, err)
+		}
+	}
+	if _, err := NewLimiter(LimiterConfig{Rate: 1, Per: 24 * time.Hour, Burst: 365 * 50}); err != nil {
+		t.Errorf("rejected a 50-year bucket: %v", err)
+	}
+}
+
 func TestLimiterSkipsEndedContext(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		l := mustLimiter(t, LimiterConfig{Rate: 1})
