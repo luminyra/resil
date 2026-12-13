@@ -58,9 +58,10 @@ type Retry struct {
 // or runs out of attempts, and returns op's last error unchanged.
 //
 // Do stops waiting as soon as ctx is done. If that happens between attempts,
-// the returned error matches both ctx's error and op's last error with
-// [errors.Is]. If the Retry's fields are invalid, Do returns an error
-// without calling op.
+// the returned error matches ctx's error, its cause (see
+// [context.WithCancelCause]) and op's last error with [errors.Is]. If ctx
+// has already ended, Do returns its cause without calling op. If the Retry's
+// fields are invalid, Do returns an error without calling op.
 func (r Retry) Do(ctx context.Context, op func(context.Context) error) error {
 	_, err := r.Get(ctx, func(ctx context.Context) (struct{}, error) {
 		return struct{}{}, op(ctx)
@@ -75,6 +76,10 @@ func (r Retry) Get[T any](ctx context.Context, op func(context.Context) (T, erro
 		var zero T
 		return zero, err
 	}
+	if ctx.Err() != nil {
+		var zero T
+		return zero, context.Cause(ctx)
+	}
 	attempts := cmp.Or(r.Attempts, DefaultAttempts)
 	for attempt := 1; ; attempt++ {
 		value, err := op(ctx)
@@ -85,8 +90,8 @@ func (r Retry) Get[T any](ctx context.Context, op func(context.Context) (T, erro
 		if r.OnRetry != nil {
 			r.OnRetry(attempt, err, wait)
 		}
-		if ctxErr := sleep(ctx, wait); ctxErr != nil {
-			return value, &interruptedError{ctxErr: ctxErr, last: err, attempts: attempt}
+		if !sleep(ctx, wait) {
+			return value, &interruptedError{ctxErr: ctx.Err(), cause: context.Cause(ctx), last: err, attempts: attempt}
 		}
 	}
 }
@@ -149,32 +154,41 @@ func (r Retry) wait(attempt int) time.Duration {
 	return time.Duration(delay)
 }
 
-func sleep(ctx context.Context, d time.Duration) error {
+// sleep waits for d and reports false if ctx ended first.
+func sleep(ctx context.Context, d time.Duration) bool {
 	if d <= 0 {
-		return ctx.Err()
+		return ctx.Err() == nil
 	}
 	timer := time.NewTimer(d)
 	defer timer.Stop()
 	select {
 	case <-timer.C:
-		return nil
+		return true
 	case <-ctx.Done():
-		return ctx.Err()
+		return false
 	}
 }
 
 // interruptedError reports that ctx ended while waiting for the next attempt.
+// It matches both the context's error and its cause, which differ for a
+// context ended with a custom cause.
 type interruptedError struct {
 	ctxErr   error
+	cause    error
 	last     error
 	attempts int
 }
 
 func (e *interruptedError) Error() string {
-	return fmt.Sprintf("resil: %v after %d attempts: %v", e.ctxErr, e.attempts, e.last)
+	return fmt.Sprintf("resil: %v after %d attempts: %v", e.cause, e.attempts, e.last)
 }
 
-func (e *interruptedError) Unwrap() []error { return []error{e.ctxErr, e.last} }
+func (e *interruptedError) Unwrap() []error {
+	if e.cause == e.ctxErr {
+		return []error{e.ctxErr, e.last}
+	}
+	return []error{e.ctxErr, e.cause, e.last}
+}
 
 // Stop marks err as not worth retrying: [Retry] returns it immediately,
 // whatever Retry.Retryable says. The returned error has the same message as

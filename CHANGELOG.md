@@ -12,6 +12,15 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `KeyedLimiter` gives each key, such as a client address or an account, its own token bucket, for limiting the requests a server accepts per caller. It remembers a bounded number of keys, forgetting refilled buckets first.
 - `BreakerConfig.Validate`, `BulkheadConfig.Validate` and `Hedge.Validate` check settings without creating the building block, like `Retry.Validate`.
 
+### Changed
+
+- `Retry.Do` and `Retry.Get` return the cause of an already ended context without running the operation, like `Limiter` and `Bulkhead`.
+
+### Fixed
+
+- `Breaker` no longer counts a call as failed when the caller's context was cancelled with a custom cause (`context.WithCancelCause`) and the operation returned that cause. Before, one such cancellation could open a breaker set to `Failures: 1`.
+- When the context ends between attempts, the error from `Retry` matches the context's cause as well as its error and the last failure, and its message shows the cause.
+
 ## [0.3.1] - 2026-12-09
 
 ### Added

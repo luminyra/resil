@@ -235,14 +235,42 @@ func TestRetryStopsWhenContextEndsDuringAttempt(t *testing.T) {
 	}
 }
 
+func TestRetrySkipsEndedContext(t *testing.T) {
+	cause := errors.New("request gone")
+	ctx, cancel := context.WithCancelCause(t.Context())
+	cancel(cause)
+	err := Retry{}.Do(ctx, func(context.Context) error {
+		t.Error("op ran on an ended context")
+		return nil
+	})
+	if err != cause {
+		t.Fatalf("err = %v, want the context's cause", err)
+	}
+}
+
+func TestRetryInterruptedByCause(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cause := errors.New("shutting down")
+		ctx, cancel := context.WithCancelCause(t.Context())
+		time.AfterFunc(50*time.Millisecond, func() { cancel(cause) })
+		err := Retry{}.Do(ctx, func(context.Context) error { return errBoom })
+		if !errors.Is(err, cause) || !errors.Is(err, context.Canceled) || !errors.Is(err, errBoom) {
+			t.Fatalf("err = %v, want the cause, context.Canceled and the last failure", err)
+		}
+		if want := "resil: shutting down after 1 attempts: boom"; err.Error() != want {
+			t.Fatalf("err = %q, want %q", err, want)
+		}
+	})
+}
+
 func TestRetryZeroWaitChecksContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if err := sleep(ctx, 0); err != context.Canceled {
-		t.Fatalf("err = %v", err)
+	if sleep(ctx, 0) {
+		t.Fatal("sleep(0) with an ended context reported success")
 	}
-	if err := sleep(t.Context(), 0); err != nil {
-		t.Fatalf("err = %v", err)
+	if !sleep(t.Context(), 0) {
+		t.Fatal("sleep(0) with a live context reported failure")
 	}
 }
 

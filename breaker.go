@@ -81,8 +81,9 @@ type BreakerConfig struct {
 	// IsFailure reports whether an operation's error counts as a failure;
 	// errors for which it returns false count as successes. When nil, every
 	// error counts. Either way, a call whose own context was cancelled or
-	// timed out is not counted at all: the caller gave up, which says nothing
-	// about the dependency. Wrap the operation in a [Timeout] to have slow
+	// timed out is not counted at all, when the operation returns the
+	// context's error or its cause (see [context.WithCancelCause]): the
+	// caller gave up, which says nothing about the dependency. Wrap the operation in a [Timeout] to have slow
 	// calls count as failures.
 	IsFailure func(error) bool
 
@@ -225,13 +226,21 @@ func (b *Breaker) classify(ctx context.Context, err error) outcome {
 	switch {
 	case err == nil:
 		return success
-	case ctx.Err() != nil && errors.Is(err, ctx.Err()), errors.Is(err, ErrRejected):
+	case canceledBy(ctx, err), errors.Is(err, ErrRejected):
 		return ignored
 	case b.isFailure != nil && !b.isFailure(err):
 		return success
 	default:
 		return failure
 	}
+}
+
+// canceledBy reports whether err is ctx ending: ctx is done and err matches
+// its error or its cause, as set by [context.WithCancelCause] and returned by
+// operations that follow the convention of reporting [context.Cause].
+func canceledBy(ctx context.Context, err error) bool {
+	ctxErr := ctx.Err()
+	return ctxErr != nil && (errors.Is(err, ctxErr) || errors.Is(err, context.Cause(ctx)))
 }
 
 // admit reports whether a call may run, the generation it runs in, and the

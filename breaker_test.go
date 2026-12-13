@@ -138,6 +138,24 @@ func TestBreakerIgnoresCallerCancellation(t *testing.T) {
 	}
 }
 
+func TestBreakerIgnoresCallerCancellationCause(t *testing.T) {
+	b := mustBreaker(t, BreakerConfig{Failures: 1})
+	cause := errors.New("shutting down")
+	ctx, cancel := context.WithCancelCause(t.Context())
+	cancel(cause)
+	// Operations report the cause of their context, as Limiter, Bulkhead
+	// and conc.Semaphore do.
+	b.Do(ctx, func(ctx context.Context) error { return fmt.Errorf("request: %w", context.Cause(ctx)) })
+	if s := b.State(); s != Closed {
+		t.Fatalf("state = %s after the caller's cause, want closed", s)
+	}
+	// The same error with a live caller context is a failure.
+	b.Do(t.Context(), func(context.Context) error { return cause })
+	if s := b.State(); s != Open {
+		t.Fatalf("state = %s", s)
+	}
+}
+
 func TestBreakerCountsTimeouts(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		b := mustBreaker(t, BreakerConfig{Failures: 1})
