@@ -9,7 +9,7 @@
 
 resil keeps your program working when the databases, APIs and services it calls do not: it retries calls that failed for a moment, stops calling a dependency that keeps failing, caps how many calls a slow dependency can tie up, keeps calls within a rate limit, sends a backup call when one is slow, and gives up on calls that take too long.
 
-It has six building blocks, `Retry`, `Breaker`, `Bulkhead`, `Limiter`, `Hedge` and `Timeout`, with the same two methods each, and they nest like ordinary function calls.
+It has six building blocks, `Retry`, `Breaker`, `Bulkhead`, `Limiter` (with `KeyedLimiter` for one limit per caller), `Hedge` and `Timeout`, with the same two methods each, and they nest like ordinary function calls.
 
 - **Retries with backoff.** Exponential backoff with a cap and jitter, a zero value that is ready to use, and `Stop` for errors that another attempt cannot fix.
 - **Circuit breaking.** Open after N failures in a row or when a failure rate is reached over a sliding window; fail fast with `ErrOpen`; probe once after a cooldown.
@@ -33,7 +33,7 @@ It has six building blocks, `Retry`, `Breaker`, `Bulkhead`, `Limiter`, `Hedge` a
 
 resil is for code that calls something over the network: HTTP and gRPC clients, database queries, message brokers, third-party APIs. Use `Retry` when failures are usually brief, `Breaker` when a dependency can be down for a while and waiting on it would pile up requests, `Bulkhead` when a slow dependency must not take every goroutine or connection with it, `Limiter` when a dependency allows only so many calls per second or minute, `Hedge` when some replicas are occasionally slow and a duplicate read is cheap, and `Timeout` when a call can hang.
 
-Only retry operations that are safe to repeat: reads, and writes with an idempotency key. Do not wrap calls to code in the same process; a panic or a bug will not go away on the second attempt. `Limiter` limits the calls your program makes; to limit the requests your server accepts per user or per IP, put a limiter per key in your HTTP middleware, or use a dedicated server-side limiter.
+Only retry operations that are safe to repeat: reads, and writes with an idempotency key. Do not wrap calls to code in the same process; a panic or a bug will not go away on the second attempt. `Limiter` limits the calls your program makes; to limit the requests your server accepts per user or per IP, use a `KeyedLimiter`, which gives each key its own bucket.
 
 ## Install
 
@@ -200,6 +200,37 @@ err = limiter.Do(ctx, func(ctx context.Context) error {
 
 `ErrLimited` matches `ErrRejected` too. Where there is no function to wrap, such as in an HTTP handler that answers 429, `Allow` takes a token if one is free now and reports whether it did.
 
+### Limit each caller
+
+A `KeyedLimiter` applies the same `LimiterConfig` to every key, such as a client address, an account or a tenant, so one busy caller cannot use up the others' quota. It has the same methods as a `Limiter`, each taking the key:
+
+```go
+perClient, err := resil.NewKeyedLimiter(resil.LimiterConfig{
+	Rate:  60,          // 60 requests a minute per address...
+	Per:   time.Minute,
+	Burst: 30,          // ...and up to 30 at once
+}, 100_000)             // remember up to 100,000 addresses
+
+if !perClient.Allow(clientIP) {
+	http.Error(w, "too many requests", http.StatusTooManyRequests)
+	return
+}
+```
+
+It keeps a bucket only for keys that have not refilled, and forgets refilled buckets first, since a full bucket is the same as a new one. When more keys than the maximum are refilling at once, it forgets the least recently used, and that key starts again with a full bucket; size the maximum above the number of callers you expect within one refill period. A rejected call counts as a use, so a caller cannot push out its own bucket by being rejected. Limits live in the process: with several instances, each enforces its own.
+
+### Read a limit from configuration
+
+A `LimiterConfig` reads and writes a short text form, so it can sit in a configuration file or an environment variable as it is:
+
+```go
+type Config struct {
+	PerClient resil.LimiterConfig `yaml:"per_client" env:"PER_CLIENT" default:"60/1m burst=30"`
+}
+```
+
+The form is `rate/period`, then optionally `burst=n` and `wait=duration`: `60/1m burst=30`, `5/1s wait=100ms`. `String` writes the same form, so logs show `60/1m burst=30` rather than a struct.
+
 ### Send a backup call when one is slow
 
 A `Hedge` starts another call each time `Delay` passes without a success, up to `Attempts` calls (two by default), and returns the first success. The other calls are cancelled, and `Get` returns once they have finished. Set `Delay` around the dependency's 95th percentile latency, and only hedge calls that are safe to run twice at once, such as reads:
@@ -304,6 +335,7 @@ Measured with the benchmarks in this repository (`make bench`; Go 1.27.4, linux/
 | `Limiter.Do`, token available ¹ | 42 ns | 0 |
 | `Limiter.Do`, rejected ¹ | 42 ns | 0 |
 | `Limiter.Do` from 10 goroutines at once ¹ | 100 ns per call | 0 |
+| `KeyedLimiter.Allow`, 1,024 keys ¹ | 186 ns | 0 |
 | `Hedge.Do`, first call succeeds | 0.7 µs | 9 |
 
 ¹ Measured on an Apple M4 (Go 1.27.3, darwin/arm64, 10 CPUs), not on the machine above, so compare these rows with each other rather than with the rest of the table.
@@ -322,6 +354,8 @@ The figures are the overhead around an operation that returns immediately; a net
 | Call through a bulkhead | `Bulkhead.Do`, `Bulkhead.Get` |
 | Create a rate limiter | `NewLimiter(LimiterConfig)` |
 | Call through a limiter | `Limiter.Do`, `Limiter.Get`, `Limiter.Allow` |
+| Read a limit from text | `LimiterConfig.UnmarshalText`, `LimiterConfig.MarshalText`, `LimiterConfig.String` |
+| Limit each key separately | `NewKeyedLimiter(LimiterConfig, maxKeys)`, `KeyedLimiter.Do`, `KeyedLimiter.Get`, `KeyedLimiter.Allow` |
 | Hedge a slow call | `Hedge{...}.Do`, `Hedge{...}.Get` |
 | Limit a call's duration | `Timeout(d).Do`, `Timeout(d).Get` |
 | Errors to check | `ErrRejected` (matched by `ErrOpen`, `ErrFull` and `ErrLimited`), `ErrTimeout` |

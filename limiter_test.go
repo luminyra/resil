@@ -223,3 +223,15 @@ func BenchmarkLimiterAllowedParallel(b *testing.B) {
 		}
 	})
 }
+
+// Validate reports each problem on its own, for conf to list them.
+func TestLimiterConfigValidate(t *testing.T) {
+	if err := (LimiterConfig{Rate: 1}).Validate(); err != nil {
+		t.Fatal(err)
+	}
+	err := LimiterConfig{Burst: -1}.Validate()
+	joined, ok := err.(interface{ Unwrap() []error })
+	if !ok || len(joined.Unwrap()) != 2 || strings.Contains(err.Error(), "resil:") {
+		t.Fatalf("err = %v", err)
+	}
+}

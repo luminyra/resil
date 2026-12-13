@@ -37,7 +37,10 @@ type LimiterConfig struct {
 	MaxWait time.Duration
 }
 
-func (cfg LimiterConfig) validate() error {
+// Validate reports every invalid setting, so that github.com/luminyra/conf
+// rejects a bad configuration when it loads. NewLimiter and
+// NewKeyedLimiter check the same.
+func (cfg LimiterConfig) Validate() error {
 	var errs []error
 	if !(cfg.Rate > 0) || math.IsInf(cfg.Rate, 1) {
 		errs = append(errs, fmt.Errorf("rate must be positive and finite, got %v", cfg.Rate))
@@ -51,8 +54,13 @@ func (cfg LimiterConfig) validate() error {
 	if cfg.MaxWait < 0 {
 		errs = append(errs, fmt.Errorf("max wait must not be negative, got %s", cfg.MaxWait))
 	}
-	if len(errs) > 0 {
-		return fmt.Errorf("resil: invalid limiter config: %w", errors.Join(errs...))
+	return errors.Join(errs...)
+}
+
+// validate wraps Validate's error for the constructors.
+func (cfg LimiterConfig) validate() error {
+	if err := cfg.Validate(); err != nil {
+		return fmt.Errorf("resil: invalid limiter config: %w", err)
 	}
 	return nil
 }
@@ -67,12 +75,48 @@ func (cfg LimiterConfig) validate() error {
 // [Bulkhead] does that. A Limiter is safe for concurrent use. Create one with
 // [NewLimiter] per quota and share it.
 type Limiter struct {
-	interval time.Duration // time to add one token
-	limit    time.Duration // interval × burst: how far ahead calls may book
-	maxWait  time.Duration
+	rate    rate
+	maxWait time.Duration
 
 	mu  sync.Mutex
 	tat time.Time // when the bucket will be full again, given the calls so far
+}
+
+// rate holds the token bucket arithmetic shared by Limiter and KeyedLimiter.
+type rate struct {
+	interval time.Duration // time to add one token
+	limit    time.Duration // interval × burst: how far ahead calls may book
+}
+
+func newRate(cfg LimiterConfig) rate {
+	interval := max(time.Duration(math.Round(float64(cmpOr(cfg.Per, time.Second))/cfg.Rate)), 1)
+	burst := time.Duration(cmpOr(cfg.Burst, 1))
+	limit := time.Duration(math.MaxInt64)
+	if burst <= limit/interval {
+		limit = interval * burst
+	}
+	return rate{interval: interval, limit: limit}
+}
+
+// book takes the next token from a bucket that is full again at tat. It
+// returns the bucket's new tat and how long the caller must wait for the
+// token, or false, leaving the bucket alone, if that wait would exceed
+// maxWait.
+//
+// The bucket is kept as a single time, tat, at which it will be full again
+// (the generic cell rate algorithm): each call moves tat one interval later,
+// and a call may go ahead once tat is at most limit ahead of now. Calls that
+// wait therefore get tokens in the order they booked them.
+func (r rate) book(tat, now time.Time, maxWait time.Duration) (time.Time, time.Duration, bool) {
+	if tat.Before(now) {
+		tat = now
+	}
+	tat = tat.Add(r.interval)
+	d := max(tat.Sub(now)-r.limit, 0)
+	if d > maxWait {
+		return time.Time{}, 0, false
+	}
+	return tat, d, true
 }
 
 // NewLimiter returns a Limiter with a full bucket, or an error if cfg is
@@ -82,13 +126,7 @@ func NewLimiter(cfg LimiterConfig) (*Limiter, error) {
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
-	interval := max(time.Duration(math.Round(float64(cmpOr(cfg.Per, time.Second))/cfg.Rate)), 1)
-	burst := time.Duration(cmpOr(cfg.Burst, 1))
-	limit := time.Duration(math.MaxInt64)
-	if burst <= limit/interval {
-		limit = interval * burst
-	}
-	return &Limiter{interval: interval, limit: limit, maxWait: cfg.MaxWait}, nil
+	return &Limiter{rate: newRate(cfg), maxWait: cfg.MaxWait}, nil
 }
 
 // Do runs op once a token is available and returns its error unchanged. It
@@ -145,31 +183,20 @@ func (l *Limiter) wait(ctx context.Context) error {
 // reserve books the next token and returns how long the caller must wait
 // until it is due. It books nothing and reports false if that wait would
 // exceed maxWait.
-//
-// The bucket is kept as a single time, tat, at which it will be full again
-// (the generic cell rate algorithm): each call moves tat one interval later,
-// and a call may go ahead once tat is at most limit ahead of now. Calls that
-// wait therefore get tokens in the order they booked them.
 func (l *Limiter) reserve(maxWait time.Duration) (time.Duration, bool) {
 	now := time.Now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	tat := l.tat
-	if tat.Before(now) {
-		tat = now
+	tat, d, ok := l.rate.book(l.tat, now, maxWait)
+	if ok {
+		l.tat = tat
 	}
-	tat = tat.Add(l.interval)
-	d := max(tat.Sub(now)-l.limit, 0)
-	if d > maxWait {
-		return 0, false
-	}
-	l.tat = tat
-	return d, true
+	return d, ok
 }
 
 // refund returns the token of a call that gave up waiting.
 func (l *Limiter) refund() {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.tat = l.tat.Add(-l.interval)
+	l.tat = l.tat.Add(-l.rate.interval)
 }

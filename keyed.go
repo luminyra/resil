@@ -1,0 +1,163 @@
+package resil
+
+import (
+	"container/list"
+	"context"
+	"fmt"
+	"sync"
+	"time"
+)
+
+// KeyedLimiter gives every key, such as a client address, an account or a
+// tenant, its own token bucket with the same LimiterConfig. Use it to limit
+// the requests your server accepts per caller, where a single [Limiter]
+// would let one caller use up everyone's quota.
+//
+// It remembers at most maxKeys buckets. A bucket that has refilled is the
+// same as a new one, so it is forgotten first; when more keys than maxKeys
+// are still refilling, the least recently used is forgotten and that key
+// starts again with a full bucket. A rejected call counts as a use, so a
+// caller cannot push out its own bucket by being rejected. Size maxKeys above the number of keys you
+// expect within one refill period. Nothing runs in the background, and a
+// KeyedLimiter is safe for concurrent use.
+type KeyedLimiter struct {
+	rate    rate
+	maxWait time.Duration
+	maxKeys int
+
+	mu      sync.Mutex
+	buckets map[string]*list.Element // of *keyedBucket
+	recent  list.List                // most recently used first
+}
+
+type keyedBucket struct {
+	key string
+	tat time.Time
+}
+
+// NewKeyedLimiter returns a KeyedLimiter that applies cfg to each key and
+// remembers up to maxKeys buckets, or an error if cfg is invalid or maxKeys
+// is not positive.
+func NewKeyedLimiter(cfg LimiterConfig, maxKeys int) (*KeyedLimiter, error) {
+	if err := cfg.validate(); err != nil {
+		return nil, err
+	}
+	if maxKeys <= 0 {
+		return nil, fmt.Errorf("resil: invalid keyed limiter: max keys must be positive, got %d", maxKeys)
+	}
+	return &KeyedLimiter{rate: newRate(cfg), maxWait: cfg.MaxWait, maxKeys: maxKeys, buckets: make(map[string]*list.Element)}, nil
+}
+
+// Do runs op once key's bucket has a token, like [Limiter.Do].
+func (k *KeyedLimiter) Do(ctx context.Context, key string, op func(context.Context) error) error {
+	_, err := k.Get(ctx, key, func(ctx context.Context) (struct{}, error) {
+		return struct{}{}, op(ctx)
+	})
+	return err
+}
+
+// Get is like [KeyedLimiter.Do] for operations that return a value.
+func (k *KeyedLimiter) Get[T any](ctx context.Context, key string, op func(context.Context) (T, error)) (T, error) {
+	if err := k.wait(ctx, key); err != nil {
+		var zero T
+		return zero, err
+	}
+	return op(ctx)
+}
+
+// Allow takes a token from key's bucket and reports true if one is available
+// now, without waiting, like [Limiter.Allow].
+func (k *KeyedLimiter) Allow(key string) bool {
+	_, ok := k.reserve(key, 0)
+	return ok
+}
+
+func (k *KeyedLimiter) wait(ctx context.Context, key string) error {
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	d, ok := k.reserve(key, k.maxWait)
+	if !ok {
+		return ErrLimited
+	}
+	if d == 0 {
+		return nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		k.refund(key)
+		return context.Cause(ctx)
+	}
+}
+
+func (k *KeyedLimiter) reserve(key string, maxWait time.Duration) (time.Duration, bool) {
+	now := time.Now()
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if e, found := k.buckets[key]; found {
+		// A rejected key counts as used too: a caller who keeps being
+		// rejected must not be able to push its own bucket out.
+		k.recent.MoveToFront(e)
+		b := e.Value.(*keyedBucket)
+		tat, d, ok := k.rate.book(b.tat, now, maxWait)
+		if ok {
+			b.tat = tat
+		}
+		return d, ok
+	}
+	tat, d, ok := k.rate.book(time.Time{}, now, maxWait)
+	if !ok {
+		return 0, false
+	}
+	e := k.evict(now)
+	if e == nil {
+		e = k.recent.PushFront(&keyedBucket{})
+	}
+	b := e.Value.(*keyedBucket)
+	b.key, b.tat = key, tat
+	k.buckets[key] = e
+	return d, true
+}
+
+// evict makes room for a new bucket and returns a forgotten bucket's
+// element, already at the front, to reuse for it, or nil. It forgets up to
+// two refilled buckets from the least recently used end, which keeps memory
+// in step with the active keys at a bounded cost per call, and then the
+// least recently used bucket if the limiter is still full.
+func (k *KeyedLimiter) evict(now time.Time) *list.Element {
+	var spare *list.Element
+	for range 2 {
+		oldest := k.recent.Back()
+		if oldest == nil || oldest == spare || oldest.Value.(*keyedBucket).tat.After(now) {
+			break
+		}
+		delete(k.buckets, oldest.Value.(*keyedBucket).key)
+		if spare == nil {
+			spare = oldest
+			k.recent.MoveToFront(spare)
+		} else {
+			k.recent.Remove(oldest)
+		}
+	}
+	if spare == nil && k.recent.Len() >= k.maxKeys {
+		spare = k.recent.Back()
+		delete(k.buckets, spare.Value.(*keyedBucket).key)
+		k.recent.MoveToFront(spare)
+	}
+	return spare
+}
+
+// refund returns the token of a call that gave up waiting. A bucket that
+// was forgotten meanwhile is already full.
+func (k *KeyedLimiter) refund(key string) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	if e, ok := k.buckets[key]; ok {
+		b := e.Value.(*keyedBucket)
+		b.tat = b.tat.Add(-k.rate.interval)
+	}
+}

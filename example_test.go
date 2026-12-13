@@ -165,6 +165,22 @@ func ExampleLimiter() {
 	// 4 resil: rate limit exceeded true
 }
 
+func ExampleKeyedLimiter() {
+	// Each client address may sign in twice in a row, then once a minute.
+	perClient, err := resil.NewKeyedLimiter(resil.LimiterConfig{Rate: 1, Per: time.Minute, Burst: 2}, 10_000)
+	if err != nil {
+		panic(err)
+	}
+	for _, ip := range []string{"203.0.113.7", "203.0.113.7", "203.0.113.7", "198.51.100.4"} {
+		fmt.Println(ip, perClient.Allow(ip))
+	}
+	// Output:
+	// 203.0.113.7 true
+	// 203.0.113.7 true
+	// 203.0.113.7 false
+	// 198.51.100.4 true
+}
+
 func ExampleTimeout() {
 	slow := func(ctx context.Context) error {
 		select {
