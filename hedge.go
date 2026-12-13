@@ -29,6 +29,14 @@ type Hedge struct {
 	// Attempts is the maximum number of calls, including the first. Zero
 	// means DefaultHedgeAttempts. It must not be negative.
 	Attempts int
+
+	// Retryable reports whether a failed call is worth another one. When it
+	// returns false, the hedge stops: the other calls are cancelled and the
+	// error is returned. When nil, every error is worth another call except
+	// rejections matching [ErrRejected], such as [ErrOpen] from a Breaker
+	// inside the hedge. Errors wrapped with [Stop] always stop the hedge,
+	// whatever Retryable says.
+	Retryable func(error) bool
 }
 
 // Validate reports invalid Hedge settings without running an operation.
@@ -54,7 +62,9 @@ func (h Hedge) Validate() error {
 // return promptly when its context ends: a slow call that ignores it holds
 // Do back and cancels the latency that hedging saves. If
 // every call fails, Do returns the error of the last one to finish. When a
-// call fails while no other is running, the next one starts at once.
+// call fails while no other is running, the next one starts at once, unless
+// its error is not worth another call (see Hedge.Retryable): then Do
+// cancels the other calls and returns that error.
 //
 // Each call runs on its own goroutine with a context that ends when the
 // hedge is done. If a call panics, the other calls are cancelled and Do
@@ -131,6 +141,9 @@ func (h Hedge) Get[T any](ctx context.Context, op func(context.Context) (T, erro
 			if o.err == nil || o.panic != nil {
 				return finish(o)
 			}
+			if !h.retryable(o.err) {
+				return finish(o)
+			}
 			last = o
 			if running == 0 && started < limit && ctx.Err() == nil {
 				start() // nothing left to wait for
@@ -140,3 +153,5 @@ func (h Hedge) Get[T any](ctx context.Context, op func(context.Context) (T, erro
 	}
 	return last.value, last.err
 }
+
+func (h Hedge) retryable(err error) bool { return worthRetrying(h.Retryable, err) }

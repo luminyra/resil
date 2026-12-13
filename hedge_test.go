@@ -99,6 +99,49 @@ func TestHedgeFailures(t *testing.T) {
 	})
 }
 
+func TestHedgeStopsOnUnretryableError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		notFound := errors.New("not found")
+		for _, tc := range []struct {
+			name      string
+			hedge     Hedge
+			err       error
+			wantCalls int32
+		}{
+			{"stop", Hedge{Delay: time.Second, Attempts: 3}, Stop(notFound), 1},
+			{"stop beats Retryable", Hedge{Delay: time.Second, Attempts: 3, Retryable: func(error) bool { return true }}, Stop(notFound), 1},
+			{"rejected", Hedge{Delay: time.Second, Attempts: 3}, ErrOpen, 1},
+			{"custom", Hedge{Delay: time.Second, Attempts: 3, Retryable: func(err error) bool { return !errors.Is(err, notFound) }}, notFound, 1},
+			{"custom retries rejections", Hedge{Delay: time.Second, Attempts: 3, Retryable: func(error) bool { return true }}, ErrOpen, 3},
+		} {
+			var calls atomic.Int32
+			err := tc.hedge.Do(t.Context(), func(context.Context) error {
+				calls.Add(1)
+				return tc.err
+			})
+			if !errors.Is(err, tc.err) || calls.Load() != tc.wantCalls {
+				t.Errorf("%s: Do = %v after %d calls, want %v after %d", tc.name, err, calls.Load(), tc.err, tc.wantCalls)
+			}
+		}
+
+		// An unretryable failure of the backup cancels the slow first call
+		// instead of waiting for it.
+		var calls, canceled atomic.Int32
+		start := time.Now()
+		err := Hedge{Delay: 100 * time.Millisecond}.Do(t.Context(), func(ctx context.Context) error {
+			if calls.Add(1) == 2 {
+				return Stop(notFound)
+			}
+			<-ctx.Done()
+			canceled.Add(1)
+			return ctx.Err()
+		})
+		if !errors.Is(err, notFound) || !IsStop(err) || canceled.Load() != 1 || time.Since(start) != 100*time.Millisecond {
+			t.Fatalf("Do = %v, canceled %d, after %s; want the backup's stop error at 100ms", err, canceled.Load(), time.Since(start))
+		}
+	})
+}
+
 func TestHedgeCallerCancels(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		op, calls, canceled := replica(time.Hour, time.Hour, time.Hour)

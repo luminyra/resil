@@ -10,10 +10,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - `LimiterConfig` reads and writes a text form, `60/1m burst=30 wait=100ms`, for configuration files and environment variables, and prints in it. Its `Validate` reports each bad setting, so github.com/luminyra/conf rejects a bad limit when it loads the configuration.
 - `KeyedLimiter` gives each key, such as a client address or an account, its own token bucket, for limiting the requests a server accepts per caller. It remembers a bounded number of keys, forgetting refilled buckets first.
+- `Hedge.Retryable` decides which failures are worth another call, like `Retry.Retryable`.
 - `BreakerConfig.Validate`, `BulkheadConfig.Validate` and `Hedge.Validate` check settings without creating the building block, like `Retry.Validate`.
 
 ### Changed
 
+- **Behavior change:** `Hedge` no longer starts the next call at once after a failure wrapped with `Stop` or matching `ErrRejected` (such as `ErrOpen` from a breaker inside the hedge); it cancels the other calls and returns that error. `Hedge.Retryable` changes which errors end the hedge.
 - `Retry.Do` and `Retry.Get` return the cause of an already ended context without running the operation, like `Limiter` and `Bulkhead`.
 
 ### Fixed

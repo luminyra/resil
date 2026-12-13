@@ -121,12 +121,16 @@ func (r Retry) Validate() error {
 	return nil
 }
 
-func (r Retry) retryable(err error) bool {
+func (r Retry) retryable(err error) bool { return worthRetrying(r.Retryable, err) }
+
+// worthRetrying applies a Retryable setting: errors marked with Stop never
+// are, and a nil retryable rejects only rejections.
+func worthRetrying(retryable func(error) bool, err error) bool {
 	if IsStop(err) {
 		return false
 	}
-	if r.Retryable != nil {
-		return r.Retryable(err)
+	if retryable != nil {
+		return retryable(err)
 	}
 	return !errors.Is(err, ErrRejected)
 }
