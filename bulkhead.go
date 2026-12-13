@@ -37,7 +37,9 @@ type BulkheadConfig struct {
 	MaxWait time.Duration
 }
 
-func (cfg BulkheadConfig) validate() error {
+// Validate reports invalid settings without creating a Bulkhead.
+// NewBulkhead checks the same.
+func (cfg BulkheadConfig) Validate() error {
 	var errs []error
 	if cfg.MaxConcurrent <= 0 {
 		errs = append(errs, fmt.Errorf("max concurrent must be positive, got %d", cfg.MaxConcurrent))
@@ -65,7 +67,7 @@ type Bulkhead struct {
 
 // NewBulkhead returns a Bulkhead, or an error if cfg is invalid.
 func NewBulkhead(cfg BulkheadConfig) (*Bulkhead, error) {
-	if err := cfg.validate(); err != nil {
+	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
 	return &Bulkhead{slots: conc.NewSemaphore(int64(cfg.MaxConcurrent)), maxWait: cfg.MaxWait}, nil

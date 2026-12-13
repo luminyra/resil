@@ -93,7 +93,9 @@ type BreakerConfig struct {
 	OnStateChange func(from, to State)
 }
 
-func (cfg BreakerConfig) validate() error {
+// Validate reports invalid settings without creating a Breaker. A zero
+// BreakerConfig is valid. NewBreaker checks the same.
+func (cfg BreakerConfig) Validate() error {
 	var errs []error
 	if cfg.Failures < 0 {
 		errs = append(errs, fmt.Errorf("failures must not be negative, got %d", cfg.Failures))
@@ -147,7 +149,7 @@ type Breaker struct {
 
 // NewBreaker returns a closed Breaker, or an error if cfg is invalid.
 func NewBreaker(cfg BreakerConfig) (*Breaker, error) {
-	if err := cfg.validate(); err != nil {
+	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
 	b := &Breaker{

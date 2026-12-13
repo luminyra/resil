@@ -31,7 +31,9 @@ type Hedge struct {
 	Attempts int
 }
 
-func (h Hedge) validate() error {
+// Validate reports invalid Hedge settings without running an operation.
+// Do and Get check the same.
+func (h Hedge) Validate() error {
 	var errs []error
 	if h.Delay <= 0 {
 		errs = append(errs, fmt.Errorf("delay must be positive, got %s", h.Delay))
@@ -69,7 +71,7 @@ func (h Hedge) Do(ctx context.Context, op func(context.Context) error) error {
 // Get is like [Hedge.Do] for operations that return a value. It returns the
 // value of the call that succeeded.
 func (h Hedge) Get[T any](ctx context.Context, op func(context.Context) (T, error)) (T, error) {
-	if err := h.validate(); err != nil {
+	if err := h.Validate(); err != nil {
 		var zero T
 		return zero, err
 	}
