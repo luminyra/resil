@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
@@ -121,6 +122,29 @@ func TestKeyedLimiterRefundAfterForget(t *testing.T) {
 	k.refund("missing") // a forgotten bucket is full; nothing to return
 	if len(k.buckets) != 0 {
 		t.Fatal("refund created a bucket")
+	}
+}
+
+func TestKeyedLimiterLongKeys(t *testing.T) {
+	k := mustKeyed(t, LimiterConfig{Rate: 1, Per: time.Hour}, 10)
+	long := strings.Repeat("x", 1<<20)
+	if !k.Allow(long+"a") || k.Allow(long+"a") {
+		t.Fatal("a long key does not get its own bucket")
+	}
+	if !k.Allow(long + "b") {
+		t.Fatal("long keys that differ only at the end share a bucket")
+	}
+	short := strings.Repeat("y", MaxKeyBytes)
+	if !k.Allow(short) || k.Allow(short) {
+		t.Fatal("a key of MaxKeyBytes does not get its own bucket")
+	}
+	for key := range k.buckets {
+		if len(key) > MaxKeyBytes {
+			t.Fatalf("stored a %d-byte key", len(key))
+		}
+	}
+	if _, ok := k.buckets[short]; !ok {
+		t.Fatal("a key of MaxKeyBytes was not stored as it is")
 	}
 }
 

@@ -3,6 +3,7 @@ package resil
 import (
 	"container/list"
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"sync"
 	"time"
@@ -20,6 +21,10 @@ import (
 // caller cannot push out its own bucket by being rejected. Size maxKeys above the number of keys you
 // expect within one refill period. Nothing runs in the background, and a
 // KeyedLimiter is safe for concurrent use.
+//
+// Keys longer than MaxKeyBytes are remembered by their SHA-256 digest
+// instead, so a key taken from a request, however long, costs a bounded
+// amount of memory. Distinct keys still get distinct buckets.
 type KeyedLimiter struct {
 	rate    rate
 	maxWait time.Duration
@@ -28,6 +33,21 @@ type KeyedLimiter struct {
 	mu      sync.Mutex
 	buckets map[string]*list.Element // of *keyedBucket
 	recent  list.List                // most recently used first
+}
+
+// MaxKeyBytes is the longest key a [KeyedLimiter] stores as it is. Longer
+// keys are stored as their 32-byte SHA-256 digest.
+const MaxKeyBytes = 64
+
+// bucketKey returns the map key for key: key itself, or its digest if it is
+// longer than MaxKeyBytes. A digest is shorter than MaxKeyBytes, so it can
+// only equal a stored short key by a SHA-256 preimage.
+func bucketKey(key string) string {
+	if len(key) <= MaxKeyBytes {
+		return key
+	}
+	sum := sha256.Sum256([]byte(key))
+	return string(sum[:])
 }
 
 type keyedBucket struct {
@@ -68,7 +88,7 @@ func (k *KeyedLimiter) Get[T any](ctx context.Context, key string, op func(conte
 // Allow takes a token from key's bucket and reports true if one is available
 // now, without waiting, like [Limiter.Allow].
 func (k *KeyedLimiter) Allow(key string) bool {
-	_, ok := k.reserve(key, 0)
+	_, ok := k.reserve(bucketKey(key), 0)
 	return ok
 }
 
@@ -76,6 +96,7 @@ func (k *KeyedLimiter) wait(ctx context.Context, key string) error {
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
 	}
+	key = bucketKey(key)
 	d, ok := k.reserve(key, waitLimit(ctx, k.maxWait))
 	if !ok {
 		return ErrLimited
