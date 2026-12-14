@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math/rand/v2"
 	"slices"
 	"strings"
 	"sync"
@@ -529,7 +530,14 @@ func (b *Bans) ban(lvl int, now time.Time) BanRecord {
 }
 
 // maxUpdates bounds the attempts of a write that keeps conflicting.
-const maxUpdates = 16
+const maxUpdates = 64
+
+// conflictPause returns how long a write waits after its attempt-th conflict
+// before it reads the record again: a random pause that doubles with each
+// conflict, so writers that collide spread out instead of retrying in step.
+func conflictPause(attempt int) time.Duration {
+	return time.Duration(rand.Int64N(int64(100*time.Microsecond) << min(attempt, 6)))
+}
 
 // update applies change to key's record, unless key is banned, retrying
 // when another process wrote first, and returns how long key is banned for.
@@ -564,7 +572,7 @@ func (b *Bans) write(ctx context.Context, store BanStore, guard *storeGuard, sk 
 		}
 		return guard.do(ctx, op)
 	}
-	for range maxUpdates {
+	for attempt := range maxUpdates {
 		var rec BanRecord
 		if err := call(func(ctx context.Context) error {
 			var err error
@@ -584,6 +592,9 @@ func (b *Bans) write(ctx context.Context, store BanStore, guard *storeGuard, sk 
 			return err
 		})
 		if errors.Is(err, ErrStoreConflict) {
+			if !sleep(ctx, conflictPause(attempt)) {
+				return time.Time{}, time.Time{}, 0, context.Cause(ctx)
+			}
 			continue
 		}
 		if err != nil {
