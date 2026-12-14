@@ -2,8 +2,13 @@ package resil_test
 
 import (
 	"context"
+	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
+	"io"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -363,4 +368,135 @@ func ExampleBans() {
 	// violation 3: banned for 1m0s
 	// true
 	// banned after Unban: false
+}
+
+// exampleCounterDB is a database/sql driver that runs the statements of a
+// SQLCounterStore on a map, so the example needs no database server.
+type exampleCounterDB struct {
+	mu      sync.Mutex
+	created bool
+	rows    map[string]exampleCounter
+}
+
+type exampleCounter struct{ total, expires int64 }
+
+func (d *exampleCounterDB) Connect(context.Context) (driver.Conn, error) { return d, nil }
+func (d *exampleCounterDB) Driver() driver.Driver                        { return nil }
+func (d *exampleCounterDB) Prepare(string) (driver.Stmt, error) {
+	return nil, errors.New("prepare not supported")
+}
+func (d *exampleCounterDB) Close() error { return nil }
+func (d *exampleCounterDB) Begin() (driver.Tx, error) {
+	return nil, errors.New("transactions not supported")
+}
+
+func (d *exampleCounterDB) ExecContext(_ context.Context, query string, args []driver.NamedValue) (driver.Result, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if strings.HasPrefix(query, "CREATE TABLE IF NOT EXISTS ") {
+		d.created = true
+		return driver.RowsAffected(0), nil
+	}
+	if !d.created {
+		return nil, errors.New("no such table: resil_counters")
+	}
+	if !strings.HasPrefix(query, "DELETE FROM ") {
+		return nil, errors.New("unexpected statement: " + query)
+	}
+	now := args[0].Value.(int64)
+	var n int64
+	for key, c := range d.rows {
+		if c.expires <= now {
+			delete(d.rows, key)
+			n++
+		}
+	}
+	return driver.RowsAffected(n), nil
+}
+
+func (d *exampleCounterDB) QueryContext(_ context.Context, query string, args []driver.NamedValue) (driver.Rows, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if !d.created {
+		return nil, errors.New("no such table: resil_counters")
+	}
+	switch {
+	case strings.HasPrefix(query, "INSERT INTO ") && len(args) == 4: // Add
+		key, n := args[0].Value.(string), args[1].Value.(int64)
+		expires, now := args[2].Value.(int64), args[3].Value.(int64)
+		c, ok := d.rows[key]
+		if !ok || c.expires <= now { // an expired counter starts over
+			c = exampleCounter{expires: expires}
+		}
+		c.total += n
+		d.rows[key] = c
+		return &counterRows{totals: []int64{c.total}}, nil
+	case strings.HasPrefix(query, "SELECT total FROM ") && len(args) == 2: // Load
+		key, now := args[0].Value.(string), args[1].Value.(int64)
+		if c, ok := d.rows[key]; ok && c.expires > now {
+			return &counterRows{totals: []int64{c.total}}, nil
+		}
+		return &counterRows{}, nil
+	}
+	return nil, errors.New("unexpected query: " + query)
+}
+
+type counterRows struct{ totals []int64 }
+
+func (r *counterRows) Columns() []string { return []string{"total"} }
+func (r *counterRows) Close() error      { return nil }
+func (r *counterRows) Next(dest []driver.Value) error {
+	if len(r.totals) == 0 {
+		return io.EOF
+	}
+	dest[0], r.totals = r.totals[0], r.totals[1:]
+	return nil
+}
+
+// A rate limit kept in a database table, for a service that already shares a
+// database. The example runs the store on an in-memory stand-in for the driver.
+func ExampleNewSQLCounterStore() {
+	db := sql.OpenDB(&exampleCounterDB{rows: map[string]exampleCounter{}})
+	defer db.Close()
+	store, err := resil.NewSQLCounterStore(db, "")
+	if err != nil {
+		panic(err)
+	}
+	ctx := context.Background()
+	if err := store.CreateTable(ctx); err != nil {
+		panic(err)
+	}
+
+	// Allow three logins a minute from one address. Each attempt adds one to
+	// the counter, which starts over once the minute has passed.
+	for i := 1; i <= 4; i++ {
+		total, err := store.Add(ctx, "login:203.0.113.7", 1, time.Minute)
+		if err != nil {
+			panic(err)
+		}
+		fmt.Printf("attempt %d: total=%d limited=%v\n", i, total, total > 3)
+	}
+
+	// A one-time code expires after a millisecond. The sweep removes it and
+	// keeps the login counter, which lives for a minute.
+	if _, err := store.Add(ctx, "otp:alice", 1, time.Millisecond); err != nil {
+		panic(err)
+	}
+	time.Sleep(10 * time.Millisecond)
+	swept, err := store.DeleteExpired(ctx)
+	if err != nil {
+		panic(err)
+	}
+	logins, err := store.Load(ctx, "login:203.0.113.7")
+	if err != nil {
+		panic(err)
+	}
+	fmt.Printf("swept %d expired counter, login total=%d\n", swept, logins)
+
+	// Output:
+	// attempt 1: total=1 limited=false
+	// attempt 2: total=2 limited=false
+	// attempt 3: total=3 limited=false
+	// attempt 4: total=4 limited=true
+	// swept 1 expired counter, login total=4
 }
