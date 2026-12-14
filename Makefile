@@ -4,12 +4,17 @@ GO    ?= go
 BENCH ?= .
 COUNT ?= 6
 COVER_MIN ?= 95
+MODULES := . nats
 
 .DEFAULT_GOAL := help
-.PHONY: help fmt fmt-check tidy vet fix test race cover bench examples check clean
+.PHONY: help fmt fmt-check tidy vet fix test race cover bench examples check integration clean
 
 help: ## List the available targets
 	@awk 'BEGIN { FS = ":.*## " } /^[a-z-]+:.*## / { printf "  %-10s %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
+
+define in_modules
+	@set -e; for module in $(MODULES); do (cd "$$module" && $(1)); done
+endef
 
 fmt: ## Format all Go files
 	gofmt -w .
@@ -17,34 +22,38 @@ fmt: ## Format all Go files
 fmt-check: ## Fail if a Go file is not formatted
 	@files="$$(gofmt -l .)"; if [ -n "$$files" ]; then echo "not formatted (run make fmt):"; echo "$$files"; exit 1; fi
 
-tidy: ## Fail if go.mod or go.sum need tidying
-	$(GO) mod tidy -diff
+tidy: ## Fail if go.mod or go.sum need tidying, in every module
+	$(call in_modules,$(GO) mod tidy -diff)
 
-vet: ## Run go vet
-	$(GO) vet ./...
+vet: ## Run go vet in every module
+	$(call in_modules,$(GO) vet ./...)
 
-fix: ## Show the modernizations go fix would apply
-	$(GO) fix -diff ./...
+fix: ## Show the modernizations go fix would apply, in every module
+	$(call in_modules,$(GO) fix -diff ./...)
 
-test: ## Run the tests
-	$(GO) test -count=1 ./...
+test: ## Run the tests in every module
+	$(call in_modules,$(GO) test -count=1 ./...)
 
-race: ## Run the tests with the race detector, in random order
-	$(GO) test -race -count=1 -shuffle=on ./...
+race: ## Run the tests with the race detector, in random order, in every module
+	$(call in_modules,$(GO) test -race -count=1 -shuffle=on ./...)
 
-cover: ## Run shuffled race tests and check library coverage against COVER_MIN percent
-	$(GO) test -race -count=1 -shuffle=on -coverpkg=. -coverprofile=coverage.out ./...
-	@total=$$($(GO) tool cover -func=coverage.out | awk '/^total:/ { sub(/%/, "", $$NF); print $$NF }'); \
-	echo "coverage: $$total% of the library package (minimum $(COVER_MIN)%)"; \
-	awk -v total="$$total" -v min="$(COVER_MIN)" 'BEGIN { exit !(total >= min) }' || { echo "coverage is below $(COVER_MIN)%"; exit 1; }
+cover: ## Run shuffled race tests and check each module's library coverage against COVER_MIN percent
+	@set -e; for module in $(MODULES); do (cd "$$module" && \
+		$(GO) test -race -count=1 -shuffle=on -coverpkg=. -coverprofile=coverage.out ./... && \
+		total=$$($(GO) tool cover -func=coverage.out | awk '/^total:/ { sub(/%/, "", $$NF); print $$NF }') && \
+		echo "coverage: $$total% of the $$module package (minimum $(COVER_MIN)%)" && \
+		{ awk -v total="$$total" -v min="$(COVER_MIN)" 'BEGIN { exit !(total >= min) }' || { echo "coverage is below $(COVER_MIN)%"; exit 1; }; }); done
 
 bench: ## Run benchmarks (BENCH=regexp, COUNT=runs) and save them to bench.txt
 	$(GO) test -run='^$$' -bench='$(BENCH)' -benchmem -count=$(COUNT) . | tee bench.txt
 
-examples: ## Run the package examples and verify their output
-	$(GO) test -count=1 -run='^Example' ./...
+examples: ## Run the package examples and verify their output, in every module
+	$(call in_modules,$(GO) test -count=1 -run='^Example' ./...)
 
 check: fmt-check tidy vet cover examples ## Run the same checks as CI
 
+integration: ## Test the NATS stores against a disposable nats:2.12 container (needs Docker)
+	./integration.sh
+
 clean: ## Remove files created by cover and bench
-	rm -f coverage.out bench.txt
+	rm -f coverage.out nats/coverage.out bench.txt

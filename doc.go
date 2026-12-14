@@ -36,6 +36,19 @@
 // keep failing, with Envoy's semantics: exponential backoff and a cap on the
 // share of endpoints ejected at once.
 //
+// # Limits and bans shared by every process
+//
+// A [Limiter] and a [KeyedLimiter] count in the process. For anti-abuse
+// limits that must hold however requests are spread over nodes, a
+// [SharedLimiter] keeps per-key counters in a [CounterStore] that every
+// process shares, and a [Bans] bans keys that keep misbehaving for
+// escalating durations, with records in a [BanStore]. Both keep what they
+// can in the process, so that most calls do not wait on the store, and
+// follow an explicit [StoreFailure] policy when it cannot be reached.
+// [MemoryCounterStore] and [MemoryBanStore] serve tests and single
+// processes; github.com/luminyra/resil/nats implements both stores on NATS
+// JetStream.
+//
 // # Combining them
 //
 // The building blocks nest as closures, so the order is visible at the call

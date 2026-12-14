@@ -9,7 +9,7 @@
 
 resil keeps your program working when the databases, APIs and services it calls do not: it retries calls that failed for a moment, stops calling a dependency that keeps failing, caps how many calls a slow dependency can tie up, keeps calls within a rate limit, sends a backup call when one is slow, and gives up on calls that take too long.
 
-It has six building blocks, `Retry`, `Breaker`, `Bulkhead`, `Limiter` (with `KeyedLimiter` for one limit per caller), `Hedge` and `Timeout`, with the same two methods each, and they nest like ordinary function calls. For proxies, gateways and busy servers it adds the pieces that keep overload from spreading: a `RetryBudget`, an `AdaptiveLimiter`, a CPU `Shedder`, and, for load balancers, `PeakEWMA` latency and an `OutlierDetector`.
+It has six building blocks, `Retry`, `Breaker`, `Bulkhead`, `Limiter` (with `KeyedLimiter` for one limit per caller), `Hedge` and `Timeout`, with the same two methods each, and they nest like ordinary function calls. For proxies, gateways and busy servers it adds the pieces that keep overload from spreading: a `RetryBudget`, an `AdaptiveLimiter`, a CPU `Shedder`, and, for load balancers, `PeakEWMA` latency and an `OutlierDetector`. For anti-abuse controls across many nodes, a `SharedLimiter` keeps per-key limits in a store every process shares, and `Bans` bans keys that keep misbehaving for escalating durations; [`resil/nats`](nats) keeps both on NATS JetStream.
 
 - **Retries with backoff.** Exponential backoff with a cap and jitter, a zero value that is ready to use, and `Stop` for errors that another attempt cannot fix.
 - **Circuit breaking.** Open after N failures in a row or when a failure rate is reached over a sliding window; fail fast with `ErrOpen`; probe once after a cooldown.
@@ -20,6 +20,8 @@ It has six building blocks, `Retry`, `Breaker`, `Bulkhead`, `Limiter` (with `Key
 - **Adaptive concurrency.** A limit on calls in flight that finds itself from observed latency (Netflix's Gradient2) and fails fast with `ErrOverloaded`.
 - **CPU load shedding.** Reject work with `ErrOverloaded` while the process uses more than 90% of its CPU; the check is one atomic load.
 - **Load balancer signals.** Peak-EWMA latency per endpoint for power-of-two-choices balancing, and Envoy-style outlier ejection with exponential backoff and a cap on how many endpoints are out at once.
+- **Limits across nodes.** Per-user or per-address limits that hold however requests are spread over processes, with one atomic counter add per call or per batch, and an explicit policy for when the store is down.
+- **Escalating bans.** Ban a key after N violations within a window, for 1, 30, then 60 minutes by default, forgive one step a day, and answer `Banned` from memory.
 - **Timeouts that tell their own deadline apart.** A call that ran out of time matches `ErrTimeout`, so it is retried and counted as a failure, while a request the caller cancelled is neither.
 - **Plain Go.** Errors come back unchanged, every call takes a `context.Context`, and `Get` is a Go 1.27 generic method that returns your value.
 - **Nothing in the way.** A closed breaker adds 11 ns, a first-try success adds 4 ns, neither allocates, and only `Hedge` and `Shedder` start goroutines.
@@ -39,7 +41,7 @@ resil is for code that calls something over the network: HTTP and gRPC clients, 
 
 In a gateway or a proxy, where one slow backend can take every request with it, add a `RetryBudget` to the retries, an `AdaptiveLimiter` per backend or in front of the whole server, and a `Shedder` at the front door. A load balancer can rank endpoints by `PeakEWMA` latency and skip those an `OutlierDetector` has ejected.
 
-Only retry operations that are safe to repeat: reads, and writes with an idempotency key. Do not wrap calls to code in the same process; a panic or a bug will not go away on the second attempt. `Limiter` limits the calls your program makes; to limit the requests your server accepts per user or per IP, use a `KeyedLimiter`, which gives each key its own bucket.
+Only retry operations that are safe to repeat: reads, and writes with an idempotency key. Do not wrap calls to code in the same process; a panic or a bug will not go away on the second attempt. `Limiter` limits the calls your program makes; to limit the requests your server accepts per user or per IP, use a `KeyedLimiter`, which gives each key its own bucket. When those requests are spread over several instances and the limit must hold for all of them together, such as message sends per user on a chat backend, use a `SharedLimiter`, and `Bans` for callers that keep hitting it.
 
 ## Install
 
@@ -48,6 +50,12 @@ go get github.com/luminyra/resil
 ```
 
 resil requires Go 1.27 or later. It uses the standard library and the Luminyra foundation libraries `conc` and `fp`.
+
+The NATS stores for `SharedLimiter` and `Bans` are a module of their own, so that only programs that use them depend on nats.go:
+
+```sh
+go get github.com/luminyra/resil/nats
+```
 
 ## Getting started
 
@@ -223,7 +231,7 @@ if !perClient.Allow(clientIP) {
 }
 ```
 
-It keeps a bucket only for keys that have not refilled, and forgets refilled buckets first, since a full bucket is the same as a new one. When more keys than the maximum are refilling at once, it forgets the least recently used, and that key starts again with a full bucket; size the maximum above the number of callers you expect within one refill period. A rejected call counts as a use, so a caller cannot push out its own bucket by being rejected. Limits live in the process: with several instances, each enforces its own.
+It keeps a bucket only for keys that have not refilled, and forgets refilled buckets first, since a full bucket is the same as a new one. When more keys than the maximum are refilling at once, it forgets the least recently used, and that key starts again with a full bucket; size the maximum above the number of callers you expect within one refill period. A rejected call counts as a use, so a caller cannot push out its own bucket by being rejected. Limits live in the process: with several instances, each enforces its own; a `SharedLimiter` enforces one limit across all of them.
 
 ### Read a limit from configuration
 
@@ -236,6 +244,56 @@ type Config struct {
 ```
 
 The form is `rate/period`, then optionally `burst=n` and `wait=duration`: `60/1m burst=30`, `5/1s wait=100ms`. `String` writes the same form, so logs show `60/1m burst=30` rather than a struct.
+
+### Limit each caller across all nodes
+
+A `SharedLimiter` allows each key `Limit` calls per `Window` across every process that shares its `CounterStore`, such as 20 messages a second per user on whichever connection node the user is on, or five sign-in attempts a minute per address on whichever API instance gets them. Calls beyond the limit fail fast with `ErrLimited`; `Allow` takes a context, since a call may ask the store:
+
+```go
+store, err := nats.NewCounterStore(ctx, nats.CounterConfig{JetStream: js, MaxWindow: time.Second})
+
+sends, err := resil.NewSharedLimiter(store, "send", resil.SharedLimiterConfig{
+	Limit:   20,             // 20 messages a second per user, on all nodes together
+	Batch:   5,              // take 5 from the store at a time
+	Failure: resil.FailLocal, // limit each node alone while NATS is down
+})
+
+if !sends.Allow(ctx, userID) {
+	return status.Error(codes.ResourceExhausted, "slow down")
+}
+```
+
+With `Batch` left at 1, each admitted call is one round trip to the store and the limit is exact. A larger batch books that many calls at once and admits the rest of the batch without a round trip; the price is that a node may hold booked calls it never uses, so with several nodes on one key up to (nodes × (`Batch` − 1)) calls a window go unused. A batch never admits more than the limit. A key over its limit is rejected in the process, without a round trip, for the rest of the window.
+
+`Failure` says what happens while the store cannot be reached, after `StoreTimeout` (100 ms) or an error: `FailLocal`, the default, limits each process on its own, so up to N times the limit gets through N processes meanwhile; `FailOpen` admits every call; `FailClosed` rejects every call with an error that matches `ErrRejected` (not `ErrLimited`) and wraps the store's error. After three failures in a row the store is skipped for a second, so callers do not each wait out the timeout. `OnStoreError` reports each error. `NewMemoryCounterStore` keeps the counters in the process, for tests and single instances.
+
+### Ban callers that keep misbehaving
+
+`Bans` records violations per key and bans a key once it has `Threshold` violations within `Window`: for one minute the first time, 30 minutes the next, then an hour (the `Ladder`). Each `Forgive` period (a day) after a ban brings the key one step back down. Check `Banned` before serving a key, or wrap the work in `Do`, which fails with `ErrBanned`:
+
+```go
+store, err := nats.NewBanStore(ctx, nats.BanConfig{JetStream: js})
+
+bans, err := resil.NewBans(store, "send", resil.BanConfig{
+	Threshold: 10,          // ten rejected sends...
+	Window:    time.Minute, // ...within a minute
+	OnBan: func(user string, d time.Duration) {
+		slog.Warn("banned", "user", user, "for", d)
+		hub.Disconnect(user)
+	},
+})
+go bans.Watch(ctx) // keep every active ban in memory
+
+if d, banned := bans.Banned(ctx, userID); banned {
+	return fmt.Errorf("banned for %s", d.Round(time.Second))
+}
+if !sends.Allow(ctx, userID) {
+	bans.Violation(ctx, userID)
+	return errSlowDown
+}
+```
+
+`Ban` bans a key at once, for the next step of its ladder, and `Unban` lifts a ban and forgets the key's history. With `Watch` running on a store that supports it, as the NATS store does, every active ban is kept in the process and `Banned` is a map lookup; without it, `Banned` caches what it read from the store for `CacheTTL` (one second), so a ban recorded on another node applies here within that time. While the store is down, a ban this process knows of still holds until it ends, and `Failure` decides the rest: `FailLocal` records violations and bans in the process, `FailOpen` treats unknown keys as not banned, and `FailClosed` treats every key as banned.
 
 ### Send a backup call when one is slow
 
@@ -429,6 +487,12 @@ The breaker moves from open to half-open lazily, on the next call or `State`, so
 
 **OutlierDetector** keeps one small record per key in a map behind a read-write lock: a failure streak, a sliding window when `FailureRate` is set, and the end of the current ejection as an atomic value, so `Ejected` takes a read lock and, for an ejected key, reads the clock. When a key turns out to be an outlier, a lock serializes the decision: the key is ejected only if fewer than `MaxEjectedFraction` of the keys are ejected now, for `BaseEjection` doubled once per earlier ejection that has not healed, capped by `MaxEjection`. Calls that finish while a key is ejected are ignored, and its streak and window start over when it returns.
 
+**SharedLimiter** counts with a sliding window approximated from two fixed windows, as Cloudflare's rate limiter does. Each key has a counter per window, kept by the store for two windows; a call that is the p-th of the current window, which has run for a share f of its length, is admitted while `prev × (1 − f) + p ≤ Limit`, where `prev` is the previous window's count. That keeps the burst at a window boundary, which a plain fixed window lets reach twice the limit, close to the limit, at the cost of assuming the previous window's calls were evenly spread. The algorithm was chosen for what a store can do in one round trip: a fixed-window counter is a single atomic add that returns the total, which a NATS 2.12 counter stream (`Nats-Incr`) and Redis `INCR` both answer without conflicts however many processes add at once. GCRA, which `Limiter` uses, keeps one timestamp per key that each call must read and conditionally rewrite; on a JetStream key-value bucket that is a read plus a compare-and-set, two round trips, and concurrent processes on one key keep losing the compare-and-set and retrying. Per key, a process keeps the calls it has booked, the highest count it has seen and the previous window's count, which it reads once per window; so the common call costs one add or none, and the first call of a key in a window one add and one read. A booked call that does not fit yet is kept until the previous window weighs less, and a key whose count has passed the limit is rejected locally until the window ends, so rejected calls rarely reach the store. Windows are aligned to the Unix epoch on each process's clock, so keep clocks in sync. Local state is bounded by `MaxKeys`, forgetting keys of earlier windows first.
+
+**Bans** keeps one record per key: the times of recent violations, how many bans are not yet forgiven, and when the latest ban ends. A violation reads the record and writes it back with a compare-and-set on its revision, retrying on a conflict, so processes recording violations of one key at once all count; each write sets the record's TTL to when its last violation stops counting and its last ban is forgiven, so the store forgets keys by itself. A violation while a ban is in force is ignored, as is any violation the process already knows to be banned, without a round trip. `Watch` reads every record, then follows changes, and ignores changes older than what it has already applied.
+
+**resil/nats** implements `CounterStore` on a JetStream stream with `AllowMsgCounter`, which needs NATS Server 2.12: each counter is a subject with only its latest message (`MaxMsgsPerSubject: 1`), an add is a publish with a `Nats-Incr` header whose acknowledgement carries the new total, and a read is a direct get of the subject's last message. Counter streams cannot use per-message TTLs, so the stream's `MaxAge` (twice `MaxWindow`, plus a second) drops old windows; give limits with very different windows stores of their own. `BanStore` is a key-value bucket with per-key TTLs (`LimitMarkerTTL`, NATS Server 2.11): records are JSON, writes compare the key's revision, `Unban` purges the key, and `Watch` is a key watcher. Run `make integration` to test both against a disposable `nats:2.12` container.
+
 **Timeout** derives a context with `context.WithTimeoutCause` and checks, when the operation fails, whether that cause fired while your context was still running. It never abandons a running operation, so the operation must return when its context ends.
 
 ## Performance
@@ -477,6 +541,10 @@ The figures are the overhead around an operation that returns immediately; a net
 | Call through a limiter | `Limiter.Do`, `Limiter.Get`, `Limiter.Allow` |
 | Read a limit from text | `LimiterConfig.UnmarshalText`, `LimiterConfig.MarshalText`, `LimiterConfig.String` |
 | Limit each key separately | `NewKeyedLimiter(LimiterConfig, maxKeys)`, `KeyedLimiter.Do`, `KeyedLimiter.Get`, `KeyedLimiter.Allow` |
+| Limit each key across processes | `NewSharedLimiter(CounterStore, name, SharedLimiterConfig)`, `SharedLimiter.Do`, `SharedLimiter.Get`, `SharedLimiter.Allow`, `NewMemoryCounterStore` |
+| Ban keys that keep misbehaving | `NewBans(BanStore, name, BanConfig)`, `Bans.Violation`, `Bans.Ban`, `Bans.Banned`, `Bans.Unban`, `Bans.Watch`, `Bans.Do`, `Bans.Get`, `NewMemoryBanStore` |
+| Choose what happens when a store is down | `StoreFailure`: `FailLocal`, `FailOpen`, `FailClosed` |
+| Keep limits and bans in NATS | `nats.NewCounterStore(ctx, nats.CounterConfig)`, `nats.NewBanStore(ctx, nats.BanConfig)` in `github.com/luminyra/resil/nats` |
 | Hedge a slow call | `Hedge{...}.Do`, `Hedge{...}.Get` |
 | Limit a call's duration | `Timeout(d).Do`, `Timeout(d).Get` |
 | Cap retries to a share of requests | `NewRetryBudget(RetryBudgetConfig)`, `Retry.Budget`, `RetryBudget.Deposit`, `RetryBudget.Withdraw` |
@@ -484,9 +552,9 @@ The figures are the overhead around an operation that returns immediately; a net
 | Shed load on high CPU | `NewShedder(ShedderConfig)`, `Shedder.Allow`, `Shedder.Do`, `Shedder.Get`, `Shedder.Usage`, `Shedder.Close` |
 | Track endpoint latency | `NewPeakEWMA(PeakEWMAConfig)`, `PeakEWMA.Observe`, `PeakEWMA.Value` |
 | Eject failing endpoints | `NewOutlierDetector(OutlierConfig[K])`, `OutlierDetector.Success`, `OutlierDetector.Failure`, `OutlierDetector.Ejected`, `OutlierDetector.Add`, `OutlierDetector.Remove` |
-| Errors to check | `ErrRejected` (matched by `ErrOpen`, `ErrFull`, `ErrLimited` and `ErrOverloaded`), `ErrTimeout` |
+| Errors to check | `ErrRejected` (matched by `ErrOpen`, `ErrFull`, `ErrLimited`, `ErrOverloaded` and `ErrBanned`), `ErrTimeout`, `ErrStoreConflict` |
 
-The [Go package reference](https://pkg.go.dev/github.com/luminyra/resil) documents the API. Run the [package examples](example_test.go) with `make examples` to try order lookup retries, payment gateway recovery and shipping quotes.
+The [Go package reference](https://pkg.go.dev/github.com/luminyra/resil) documents the API. Run the [package examples](example_test.go) with `make examples` to try order lookup retries, payment gateway recovery, shipping quotes, shared sign-in limits and bans.
 
 ## Versioning
 

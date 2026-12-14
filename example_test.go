@@ -309,3 +309,58 @@ func ExampleShedder() {
 	fmt.Println("200 OK")
 	// Output: 200 OK
 }
+
+func ExampleSharedLimiter() {
+	// Every process uses the same store; in production, a NATS counter
+	// stream from github.com/luminyra/resil/nats.
+	store := resil.NewMemoryCounterStore()
+	cfg := resil.SharedLimiterConfig{
+		Limit:   3,               // three sign-in attempts...
+		Window:  time.Hour,       // ...an hour per address, on all nodes together
+		Failure: resil.FailLocal, // each node limits alone while the store is down
+	}
+	nodeA, err := resil.NewSharedLimiter(store, "login", cfg)
+	if err != nil {
+		panic(err)
+	}
+	nodeB, _ := resil.NewSharedLimiter(store, "login", cfg)
+
+	ctx := context.Background()
+	for i, node := range []*resil.SharedLimiter{nodeA, nodeB, nodeA, nodeB} {
+		err := node.Do(ctx, "203.0.113.7", func(ctx context.Context) error { return nil })
+		fmt.Printf("attempt %d: limited=%t\n", i+1, errors.Is(err, resil.ErrLimited))
+	}
+	// Output:
+	// attempt 1: limited=false
+	// attempt 2: limited=false
+	// attempt 3: limited=false
+	// attempt 4: limited=true
+}
+
+func ExampleBans() {
+	bans, err := resil.NewBans(resil.NewMemoryBanStore(), "send", resil.BanConfig{
+		Threshold: 3,           // three violations...
+		Window:    time.Minute, // ...within a minute ban a user
+		Ladder:    []time.Duration{time.Minute, 30 * time.Minute, time.Hour},
+	})
+	if err != nil {
+		panic(err)
+	}
+	ctx := context.Background()
+	for i := range 3 {
+		d, _ := bans.Violation(ctx, "mallory") // such as a send rejected by a limiter
+		fmt.Printf("violation %d: banned for %s\n", i+1, d.Round(time.Minute))
+	}
+	err = bans.Do(ctx, "mallory", func(ctx context.Context) error { return nil })
+	fmt.Println(errors.Is(err, resil.ErrBanned))
+
+	bans.Unban(ctx, "mallory")
+	_, banned := bans.Banned(ctx, "mallory")
+	fmt.Println("banned after Unban:", banned)
+	// Output:
+	// violation 1: banned for 0s
+	// violation 2: banned for 0s
+	// violation 3: banned for 1m0s
+	// true
+	// banned after Unban: false
+}
