@@ -4,6 +4,8 @@ GO    ?= go
 BENCH ?= .
 COUNT ?= 6
 COVER_MIN ?= 95
+# internal/integration is a separate module with the database drivers for
+# make integration; it is not part of the checks.
 MODULES := . nats
 
 .DEFAULT_GOAL := help
@@ -52,7 +54,7 @@ examples: ## Run the package examples and verify their output, in every module
 
 check: fmt-check tidy vet cover examples ## Run the same checks as CI
 
-integration: ## Test the NATS stores against a disposable nats:2.12 container (needs Docker)
+integration: ## Test the NATS stores against nats:2.12 and SQLCounterStore against SQLite and postgres:16 (needs Docker)
 	./integration.sh
 
 clean: ## Remove files created by cover and bench

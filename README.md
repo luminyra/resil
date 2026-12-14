@@ -9,7 +9,7 @@
 
 resil keeps your program working when the databases, APIs and services it calls do not: it retries calls that failed for a moment, stops calling a dependency that keeps failing, caps how many calls a slow dependency can tie up, keeps calls within a rate limit, sends a backup call when one is slow, and gives up on calls that take too long.
 
-It has six building blocks, `Retry`, `Breaker`, `Bulkhead`, `Limiter` (with `KeyedLimiter` for one limit per caller), `Hedge` and `Timeout`, with the same two methods each, and they nest like ordinary function calls. For proxies, gateways and busy servers it adds the pieces that keep overload from spreading: a `RetryBudget`, an `AdaptiveLimiter`, a CPU `Shedder`, and, for load balancers, `PeakEWMA` latency and an `OutlierDetector`. For anti-abuse controls across many nodes, a `SharedLimiter` keeps per-key limits in a store every process shares, and `Bans` bans keys that keep misbehaving for escalating durations; [`resil/nats`](nats) keeps both on NATS JetStream.
+It has six building blocks, `Retry`, `Breaker`, `Bulkhead`, `Limiter` (with `KeyedLimiter` for one limit per caller), `Hedge` and `Timeout`, with the same two methods each, and they nest like ordinary function calls. For proxies, gateways and busy servers it adds the pieces that keep overload from spreading: a `RetryBudget`, an `AdaptiveLimiter`, a CPU `Shedder`, and, for load balancers, `PeakEWMA` latency and an `OutlierDetector`. For anti-abuse controls across many nodes, a `SharedLimiter` keeps per-key limits in a store every process shares, and `Bans` bans keys that keep misbehaving for escalating durations; `SQLCounterStore` keeps the limits in PostgreSQL or SQLite, and [`resil/nats`](nats) keeps both on NATS JetStream.
 
 - **Retries with backoff.** Exponential backoff with a cap and jitter, a zero value that is ready to use, and `Stop` for errors that another attempt cannot fix.
 - **Circuit breaking.** Open after N failures in a row or when a failure rate is reached over a sliding window; fail fast with `ErrOpen`; probe once after a cooldown.
@@ -51,7 +51,7 @@ go get github.com/luminyra/resil
 
 resil requires Go 1.27 or later. It uses the standard library and the Luminyra foundation libraries `conc` and `fp`.
 
-The NATS stores for `SharedLimiter` and `Bans` are a module of their own, so that only programs that use them depend on nats.go:
+`SQLCounterStore`, which keeps `SharedLimiter` counters in PostgreSQL or SQLite, uses `database/sql` only; bring your own driver, such as pgx. The NATS stores for `SharedLimiter` and `Bans` are a module of their own, so that only programs that use them depend on nats.go:
 
 ```sh
 go get github.com/luminyra/resil/nats
@@ -266,6 +266,49 @@ if !sends.Allow(ctx, userID) {
 With `Batch` left at 1, each admitted call is one round trip to the store and the limit is exact. A larger batch books that many calls at once and admits the rest of the batch without a round trip; the price is that a node may hold booked calls it never uses, so with several nodes on one key up to (nodes × (`Batch` − 1)) calls a window go unused. A batch never admits more than the limit. A key over its limit is rejected in the process, without a round trip, for the rest of the window.
 
 `Failure` says what happens while the store cannot be reached, after `StoreTimeout` (100 ms) or an error: `FailLocal`, the default, limits each process on its own, so up to N times the limit gets through N processes meanwhile; `FailOpen` admits every call; `FailClosed` rejects every call with an error that matches `ErrRejected` (not `ErrLimited`) and wraps the store's error. After three failures in a row the store is skipped for a second, so callers do not each wait out the timeout. `OnStoreError` reports each error. `NewMemoryCounterStore` keeps the counters in the process, for tests and single instances.
+
+### Keep shared limits in your database
+
+A service that already has PostgreSQL, and no Redis or NATS, can keep the counters of a `SharedLimiter` in a table with `SQLCounterStore`, through `database/sql` and the driver you already use:
+
+```go
+store, err := resil.NewSQLCounterStore(db, "auth.rate_limits") // "" means resil_counters
+if err != nil {
+	return err
+}
+// Once, or add store.Schema() to your migrations.
+if err := store.CreateTable(ctx); err != nil {
+	return err
+}
+
+signIns, err := resil.NewSharedLimiter(store, "sign-in", resil.SharedLimiterConfig{
+	Limit:  5,
+	Window: time.Minute,
+})
+
+// In a periodic job, such as every ten minutes:
+removed, err := store.DeleteExpired(ctx)
+```
+
+The table has one row per key and window:
+
+```sql
+CREATE TABLE IF NOT EXISTS auth.rate_limits (
+	counter_key TEXT PRIMARY KEY,
+	total BIGINT NOT NULL,
+	expires_ms BIGINT NOT NULL
+)
+```
+
+`Add` is one upsert that returns the new total, and starts a row over once its `expires_ms` (Unix milliseconds, from the process's clock) has passed; `Load` reads the row by its primary key and ignores it once expired. So a call costs one statement, and the first call of a key in a window two, as with any store; set `Batch` to make round trips rarer. Expired rows stay until `DeleteExpired` removes them, which nothing calls for you. The statements run on PostgreSQL and on SQLite 3.35 or later; MySQL lacks `RETURNING`, so implement `CounterStore` there yourself. The table name may carry a schema and must be letters, digits and underscores. Call `Allow` outside a transaction: one that rolls back gives the call back.
+
+This replaces a hand-written limiter that keeps a token bucket per key in the database, such as a GCRA `tat` column updated with `INSERT ... ON CONFLICT ... WHERE`, with the store, its cleanup and `SharedLimiter`'s local shortcuts: a key over its limit is rejected without a statement for the rest of the window, and `Failure` decides what happens while the database is down. The counting is not the same, so switching is a choice, not a refactoring:
+
+- GCRA admits a burst and then one call per interval: `Rate: 5, Per: time.Minute, Burst: 5` lets five calls through at once, then one every 12 seconds. A `SharedLimiter` with `Limit: 5, Window: time.Minute` admits five calls in a minute, estimated from two fixed windows: the previous window's count weighted by how much of it still overlaps the last minute, plus the current one's. A key that used its five calls at 00:59 gets almost nothing at 01:00 and its whole limit back by 02:00, where GCRA would give one call back every 12 seconds.
+- The estimate assumes the previous window's calls were spread evenly, so it can admit a little more or less than a true sliding window; GCRA is exact.
+- GCRA in SQL refuses a call without writing; an `Add` that goes over the limit still adds to the window's counter, which only means the key stays rejected for the rest of the window.
+- The database's `now()` serves every instance alike in a hand-written query; `SQLCounterStore` uses each process's clock, like the windows themselves.
+- Keys are stored as given (`name:key@window`, or a SHA-256 digest for keys longer than 64 bytes); hash keys before passing them in if they hold personal data, such as client addresses, that should not sit in the database in the clear.
 
 ### Ban callers that keep misbehaving
 
@@ -493,6 +536,8 @@ The breaker moves from open to half-open lazily, on the next call or `State`, so
 
 **resil/nats** implements `CounterStore` on a JetStream stream with `AllowMsgCounter`, which needs NATS Server 2.12: each counter is a subject with only its latest message (`MaxMsgsPerSubject: 1`), an add is a publish with a `Nats-Incr` header whose acknowledgement carries the new total, and a read is a direct get of the subject's last message. Counter streams cannot use per-message TTLs, so the stream's `MaxAge` (twice `MaxWindow`, plus a second) drops old windows; give limits with very different windows stores of their own. `BanStore` is a key-value bucket with per-key TTLs (`LimitMarkerTTL`, NATS Server 2.11): records are JSON, writes compare the key's revision, `Unban` purges the key, and `Watch` is a key watcher. Run `make integration` to test both against a disposable `nats:2.12` container.
 
+**SQLCounterStore** keeps one row per counter with an expiry in Unix milliseconds. `Add` is `INSERT ... ON CONFLICT (counter_key) DO UPDATE SET total = CASE WHEN cur.expires_ms <= now THEN EXCLUDED.total ELSE cur.total + EXCLUDED.total END, ... RETURNING total`, so concurrent adds to a counter serialize on its row lock and each gets its own total, and an expired row starts over in the same statement. Expiry is rounded up to the millisecond and computed on the caller's clock, since the SQL has to run on PostgreSQL and SQLite alike, which have no common clock function. `make integration` runs the store, including two limiters sharing a table and concurrent adds, against SQLite and a disposable PostgreSQL 16 container; the drivers live in the separate `internal/integration` module, so resil depends on neither.
+
 **Timeout** derives a context with `context.WithTimeoutCause` and checks, when the operation fails, whether that cause fired while your context was still running. It never abandons a running operation, so the operation must return when its context ends.
 
 ## Performance
@@ -543,6 +588,7 @@ The figures are the overhead around an operation that returns immediately; a net
 | Limit each key separately | `NewKeyedLimiter(LimiterConfig, maxKeys)`, `KeyedLimiter.Do`, `KeyedLimiter.Get`, `KeyedLimiter.Allow` |
 | Limit each key across processes | `NewSharedLimiter(CounterStore, name, SharedLimiterConfig)`, `SharedLimiter.Do`, `SharedLimiter.Get`, `SharedLimiter.Allow`, `NewMemoryCounterStore` |
 | Ban keys that keep misbehaving | `NewBans(BanStore, name, BanConfig)`, `Bans.Violation`, `Bans.Ban`, `Bans.Banned`, `Bans.Unban`, `Bans.Watch`, `Bans.Do`, `Bans.Get`, `NewMemoryBanStore` |
+| Keep shared limits in PostgreSQL or SQLite | `NewSQLCounterStore(db, table)`, `SQLCounterStore.Schema`, `SQLCounterStore.CreateTable`, `SQLCounterStore.DeleteExpired`, `DefaultCounterTable` |
 | Choose what happens when a store is down | `StoreFailure`: `FailLocal`, `FailOpen`, `FailClosed` |
 | Keep limits and bans in NATS | `nats.NewCounterStore(ctx, nats.CounterConfig)`, `nats.NewBanStore(ctx, nats.BanConfig)` in `github.com/luminyra/resil/nats` |
 | Hedge a slow call | `Hedge{...}.Do`, `Hedge{...}.Get` |
