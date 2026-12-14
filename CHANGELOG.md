@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-14
+
+Released as `v0.5.0` and `nats/v0.1.0`.
+
 ### Added
 
 - `RetryBudget` caps retries to a share of recent requests (20% plus 10 a second over 10 seconds by default), as in Finagle, so that retries cannot multiply the load on a failing dependency. Use it alone with `Deposit` and `Withdraw`, or set it as the new `Retry.Budget` field; a `Retry` whose budget is spent returns the last error as if it had run out of attempts.
