@@ -3,6 +3,7 @@
 # SQLCounterStore suite against SQLite and a disposable PostgreSQL server, in
 # Docker.
 set -eu
+cd "$(dirname "$0")/.."
 nats=
 pg=
 cleanup() {

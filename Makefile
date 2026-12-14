@@ -56,7 +56,7 @@ bench: ## Run benchmarks (BENCH=regexp, COUNT=runs) and save them to bench.txt
 check: fmt-check tidy vet fix cover ## Run the same checks as CI
 
 integration: ## Test the NATS stores against nats:2.12 and SQLCounterStore against SQLite and postgres:16 (needs Docker)
-	./integration.sh
+	./scripts/integration.sh
 
 clean: ## Remove files created by cover and bench
 	rm -f coverage.out nats/coverage.out bench.txt
