@@ -9,7 +9,7 @@ COVER_MIN ?= 95
 MODULES := . nats
 
 .DEFAULT_GOAL := help
-.PHONY: help fmt fmt-check tidy vet fix test race cover bench examples check integration clean
+.PHONY: help fmt fmt-check tidy vet fix test race cover bench check integration clean
 
 help: ## List the available targets
 	@awk 'BEGIN { FS = ":.*## " } /^[a-z-]+:.*## / { printf "  %-10s %s\n", $$1, $$2 }' $(MAKEFILE_LIST)
@@ -30,8 +30,11 @@ tidy: ## Fail if go.mod or go.sum need tidying, in every module
 vet: ## Run go vet in every module
 	$(call in_modules,$(GO) vet ./...)
 
-fix: ## Show the modernizations go fix would apply, in every module
-	$(call in_modules,$(GO) fix -diff ./...)
+fix: ## Fail if go fix would change a file in any module (the CI gate)
+	@status=0; for mod in $$(find . -name go.mod -not -path './.git/*' | sort); do \
+		dir=$$(dirname "$$mod"); out=$$(cd "$$dir" && $(GO) fix -diff ./...); \
+		if [ -n "$$out" ]; then printf '%s\n' "$$out"; status=1; fi; \
+	done; exit $$status
 
 test: ## Run the tests in every module
 	$(call in_modules,$(GO) test -count=1 ./...)
@@ -49,10 +52,8 @@ cover: ## Run shuffled race tests and check each module's library coverage again
 bench: ## Run benchmarks (BENCH=regexp, COUNT=runs) and save them to bench.txt
 	$(GO) test -run='^$$' -bench='$(BENCH)' -benchmem -count=$(COUNT) . | tee bench.txt
 
-examples: ## Run the package examples and verify their output, in every module
-	$(call in_modules,$(GO) test -count=1 -run='^Example' ./...)
 
-check: fmt-check tidy vet cover examples ## Run the same checks as CI
+check: fmt-check tidy vet fix cover ## Run the same checks as CI
 
 integration: ## Test the NATS stores against nats:2.12 and SQLCounterStore against SQLite and postgres:16 (needs Docker)
 	./integration.sh
