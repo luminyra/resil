@@ -9,16 +9,20 @@
 
 resil keeps your program working when the databases, APIs and services it calls do not: it retries calls that failed for a moment, stops calling a dependency that keeps failing, caps how many calls a slow dependency can tie up, keeps calls within a rate limit, sends a backup call when one is slow, and gives up on calls that take too long.
 
-It has six building blocks, `Retry`, `Breaker`, `Bulkhead`, `Limiter` (with `KeyedLimiter` for one limit per caller), `Hedge` and `Timeout`, with the same two methods each, and they nest like ordinary function calls.
+It has six building blocks, `Retry`, `Breaker`, `Bulkhead`, `Limiter` (with `KeyedLimiter` for one limit per caller), `Hedge` and `Timeout`, with the same two methods each, and they nest like ordinary function calls. For proxies, gateways and busy servers it adds the pieces that keep overload from spreading: a `RetryBudget`, an `AdaptiveLimiter`, a CPU `Shedder`, and, for load balancers, `PeakEWMA` latency and an `OutlierDetector`.
 
 - **Retries with backoff.** Exponential backoff with a cap and jitter, a zero value that is ready to use, and `Stop` for errors that another attempt cannot fix.
 - **Circuit breaking.** Open after N failures in a row or when a failure rate is reached over a sliding window; fail fast with `ErrOpen`; probe once after a cooldown.
 - **Bulkheads.** At most N calls in flight per dependency; the rest wait up to `MaxWait` in arrival order, then fail fast with `ErrFull`.
 - **Rate limits.** A token bucket with a burst, for quotas such as 100 calls a second; calls beyond it wait up to `MaxWait` in arrival order, then fail fast with `ErrLimited`.
 - **Hedged calls.** Start a backup call after `Delay`, use the first success, and cancel and wait for the rest.
+- **Retry budgets.** Cap retries to a share of recent requests, 20% by default, so that retries cannot multiply the load on a dependency that is already down.
+- **Adaptive concurrency.** A limit on calls in flight that finds itself from observed latency (Netflix's Gradient2) and fails fast with `ErrOverloaded`.
+- **CPU load shedding.** Reject work with `ErrOverloaded` while the process uses more than 90% of its CPU; the check is one atomic load.
+- **Load balancer signals.** Peak-EWMA latency per endpoint for power-of-two-choices balancing, and Envoy-style outlier ejection with exponential backoff and a cap on how many endpoints are out at once.
 - **Timeouts that tell their own deadline apart.** A call that ran out of time matches `ErrTimeout`, so it is retried and counted as a failure, while a request the caller cancelled is neither.
 - **Plain Go.** Errors come back unchanged, every call takes a `context.Context`, and `Get` is a Go 1.27 generic method that returns your value.
-- **Nothing in the way.** A closed breaker adds 11 ns, a first-try success adds 4 ns, neither allocates, and only `Hedge` starts goroutines.
+- **Nothing in the way.** A closed breaker adds 11 ns, a first-try success adds 4 ns, neither allocates, and only `Hedge` and `Shedder` start goroutines.
 
 <p align="center">
   <img src="https://images.luminyra.dev/luminyra/github/resil/cover.webp" alt="A spring-return circuit breaker with separated copper contacts and a timer." width="640">
@@ -32,6 +36,8 @@ It has six building blocks, `Retry`, `Breaker`, `Bulkhead`, `Limiter` (with `Key
 ## When to use it
 
 resil is for code that calls something over the network: HTTP and gRPC clients, database queries, message brokers, third-party APIs. Use `Retry` when failures are usually brief, `Breaker` when a dependency can be down for a while and waiting on it would pile up requests, `Bulkhead` when a slow dependency must not take every goroutine or connection with it, `Limiter` when a dependency allows only so many calls per second or minute, `Hedge` when some replicas are occasionally slow and a duplicate read is cheap, and `Timeout` when a call can hang.
+
+In a gateway or a proxy, where one slow backend can take every request with it, add a `RetryBudget` to the retries, an `AdaptiveLimiter` per backend or in front of the whole server, and a `Shedder` at the front door. A load balancer can rank endpoints by `PeakEWMA` latency and skip those an `OutlierDetector` has ejected.
 
 Only retry operations that are safe to repeat: reads, and writes with an idempotency key. Do not wrap calls to code in the same process; a panic or a bug will not go away on the second attempt. `Limiter` limits the calls your program makes; to limit the requests your server accepts per user or per IP, use a `KeyedLimiter`, which gives each key its own bucket.
 
@@ -243,6 +249,101 @@ order, err := resil.Hedge{Delay: 80 * time.Millisecond}.Get(ctx, func(ctx contex
 
 When a call fails while no other is running, the next one starts at once; when every call fails, `Get` returns the last error. Put the hedge right inside the retry, so that every backup call goes through the bulkhead and the breaker. A breaker does not count a backup call that was cancelled because another call won.
 
+### Cap retries to a share of the traffic
+
+`Attempts: 3` means up to three calls per request. When a dependency fails every call, that triples its load at the worst moment. A `RetryBudget` caps retries across all requests instead: by default they may add 20% to the requests of the last ten seconds, plus ten retries a second for quiet periods. Create one per dependency and set it on every `Retry` that calls it:
+
+```go
+budget, err := resil.NewRetryBudget(resil.RetryBudgetConfig{}) // 20% plus 10 a second
+
+retry := resil.Retry{Attempts: 3, Budget: budget}
+```
+
+Once the budget is spent, `Retry` returns the last error as if it had run out of attempts. Without a `Retry`, call `budget.Deposit()` for each request and retry only when `budget.Withdraw()` reports true.
+
+### Let the concurrency limit find itself
+
+A `Bulkhead` needs you to know how many calls a dependency can take. An `AdaptiveLimiter` measures it: while calls are as fast as usual the limit grows, and when they slow down, a sign that the dependency is queueing, it shrinks. Calls beyond the limit fail fast with `ErrOverloaded`:
+
+```go
+limiter, err := resil.NewAdaptiveLimiter(resil.AdaptiveLimiterConfig{MaxLimit: 500})
+
+err = limiter.Do(ctx, func(ctx context.Context) error {
+	return backend.Call(ctx, req)
+})
+```
+
+Where there is no function to wrap, such as in a proxy that streams a response, take a permit and release it when the call ends. `Done` records the latency; `Ignore` releases without recording, for calls the client cancelled:
+
+```go
+permit, ok := limiter.Acquire()
+if !ok {
+	return status.Error(codes.ResourceExhausted, "overloaded")
+}
+defer permit.Done()
+```
+
+`Do` and `Get` record every call except panics, rejections and calls whose caller gave up. Record failed calls too: a call that timed out is the clearest sign of overload.
+
+### Shed load when the CPU is full
+
+A `Shedder` samples the process's CPU usage in the background and rejects work while its average is above `Threshold` (90% by default), so that an overloaded server answers some requests quickly instead of all of them slowly. `Allow` reads one atomic value:
+
+```go
+shedder, err := resil.NewShedder(resil.ShedderConfig{Threshold: 0.85})
+defer shedder.Close()
+
+if !shedder.Allow() {
+	http.Error(w, "overloaded", http.StatusServiceUnavailable)
+	return
+}
+```
+
+Usage is a share of the CPU time Go may use, GOMAXPROCS × wall time, which Go sets from the container's CPU limit.
+
+### Pick the faster endpoint
+
+A `PeakEWMA` keeps an endpoint's latency the way Finagle and Linkerd balancers do: a slow call raises the average at once, fast calls bring it down over `Decay` (ten seconds by default), and an endpoint left alone drifts back toward zero so it gets tried again. Keep one per endpoint, and pick the better of two random endpoints by latency times load:
+
+```go
+start := time.Now()
+err := call(ctx, ep)
+ep.latency.Observe(time.Since(start))
+
+// When picking: compare two random endpoints.
+cost := func(ep *endpoint) float64 {
+	return float64(ep.latency.Value()) * float64(ep.inflight.Load()+1)
+}
+```
+
+### Stop sending to a failing endpoint
+
+An `OutlierDetector` ejects endpoints that keep failing, with the semantics of Envoy's outlier detection: after five failures in a row by default, or at a `FailureRate`, for 30 seconds the first time and twice as long each time after, up to five minutes. No more than `MaxEjectedFraction` of the endpoints (10%) are ejected at once, so a fault on your side cannot empty the pool. The key can be any comparable type:
+
+```go
+outliers, err := resil.NewOutlierDetector(resil.OutlierConfig[string]{
+	ConsecutiveFailures: 5,
+	MaxEjectedFraction:  0.3,
+	OnEject: func(addr string, d time.Duration) {
+		slog.Warn("ejected endpoint", "addr", addr, "for", d)
+	},
+})
+for _, addr := range addrs {
+	outliers.Add(addr)
+}
+
+// After each call:
+if isConnectionError(err) || is5xx(resp) {
+	outliers.Failure(addr)
+} else {
+	outliers.Success(addr)
+}
+
+// When picking: skip addresses for which outliers.Ejected(addr) is true.
+```
+
+An ejected endpoint returns by itself once its time is up. Each `Interval` (ten seconds) it then stays healthy takes one doubling back off its next ejection. As in Envoy, the first ejection is always allowed, so a pool of one can be ejected; a balancer that finds every endpoint ejected should use them anyway.
+
 ### Combine them
 
 To request a shipping quote, nest the calls as closures. A retry around a breaker around a timeout gives each attempt its own deadline, counts slow attempts as failures, and stops retrying the moment the breaker opens:
@@ -318,6 +419,16 @@ The breaker moves from open to half-open lazily, on the next call or `State`, so
 
 **Hedge** runs each call on its own goroutine with a context that ends when the hedge is done, and waits for every call before it returns, so no goroutine outlives it. A call that panics cancels the others, and `Get` re-panics with a `conc.Panic` carrying the original stack once they have finished. A failure that is not worth another call, by default one wrapped with `Stop` or matching `ErrRejected` (see `Hedge.Retryable`), ends the hedge at once instead of starting the next call.
 
+**RetryBudget** counts requests and retries over a sliding window of ten buckets, each a set of atomic counters stamped with its period, so neither `Deposit` nor `Withdraw` takes a lock. A retry is allowed while retries in the window stay at most `Ratio` × requests plus `MinPerSecond` × the window length, the same rule as Finagle's retry budget. Under concurrent use the check and the count are separate steps, so a burst of simultaneous retries can overshoot by a few.
+
+**AdaptiveLimiter** implements Gradient2 from Netflix's [concurrency-limits](https://github.com/Netflix/concurrency-limits). Taking and releasing a slot are atomic operations; once per `Window` (with at least ten calls in it), the goroutine that ends the window takes a lock and compares the window's average latency with a long-term average over 600 windows. When the two match within `Tolerance`, the limit grows by `QueueSize`; when the window is slower, the limit is scaled by their ratio, but never below half per window, and the change is smoothed by `Smoothing`. A limit that was not at least half used in the window is left alone, since nothing was learned about it. Gradient2 was chosen over Vegas because Vegas compares latency with the lowest latency ever seen, which needs that minimum to be measured under no load and to stay true; when the dependency's normal latency changes, after a deploy or a shift in traffic, Vegas either throttles a healthy dependency or misses overload until it probes again. Gradient2's long-term average follows such changes by itself, and it is the algorithm Netflix recommends by default.
+
+**Shedder** reads the process's CPU time every `Interval`. On Unix systems it calls getrusage, which is current at every call: busy time is the process's user and system CPU time, out of the elapsed time times `GOMAXPROCS`. Elsewhere it reads `runtime/metrics`: busy time is `/cpu/classes/total` minus `/cpu/classes/idle` and minus the garbage collector's work on otherwise idle processors; the runtime updates these only when a garbage collection ends, so a reading there lags by up to one GC cycle, and a sample with no collection since the last one is skipped. Each sample is the busy share since the last one, added to an exponentially weighted average with weight 1 − `Decay`, and `Allow` reads a flag the sampler sets.
+
+**PeakEWMA** keeps the average and the time of its last update in two atomic values. `Observe` replaces the average with a latency above it, or else mixes the latency in with weight 1 − e^(−Δt/Decay), where Δt is the time since the last update, in a compare-and-swap loop; `Value` applies the same decay toward zero without storing it. Racing observations may decay over the same few microseconds twice, which against a decay time of seconds is lost in rounding.
+
+**OutlierDetector** keeps one small record per key in a map behind a read-write lock: a failure streak, a sliding window when `FailureRate` is set, and the end of the current ejection as an atomic value, so `Ejected` takes a read lock and, for an ejected key, reads the clock. When a key turns out to be an outlier, a lock serializes the decision: the key is ejected only if fewer than `MaxEjectedFraction` of the keys are ejected now, for `BaseEjection` doubled once per earlier ejection that has not healed, capped by `MaxEjection`. Calls that finish while a key is ejected are ignored, and its streak and window start over when it returns.
+
 **Timeout** derives a context with `context.WithTimeoutCause` and checks, when the operation fails, whether that cause fired while your context was still running. It never abandons a running operation, so the operation must return when its context ends.
 
 ## Performance
@@ -337,10 +448,20 @@ Measured with the benchmarks in this repository (`make bench`; Go 1.27.4, linux/
 | `Limiter.Do` from 10 goroutines at once ¹ | 100 ns per call | 0 |
 | `KeyedLimiter.Allow`, 1,024 keys ¹ | 186 ns | 0 |
 | `Hedge.Do`, first call succeeds | 0.7 µs | 9 |
+| `RetryBudget.Deposit` ¹ | 23 ns | 0 |
+| `RetryBudget.Withdraw` ¹ | 33 ns | 0 |
+| `AdaptiveLimiter.Acquire` and `Permit.Done` ¹ | 31 ns | 0 |
+| `AdaptiveLimiter.Do` ¹ | 45 ns | 0 |
+| `AdaptiveLimiter` from 10 goroutines at once ¹ | 300 ns per call | 0 |
+| `Shedder.Allow` from 10 goroutines at once ¹ | 0.2 ns per call | 0 |
+| `PeakEWMA.Observe` ¹ | 49 ns | 0 |
+| `PeakEWMA.Value` ¹ | 47 ns | 0 |
+| `OutlierDetector.Ejected`, 64 keys ¹ | 9 ns | 0 |
+| `OutlierDetector.Success`, 64 keys ¹ | 12 ns | 0 |
 
 ¹ Measured on an Apple M4 (Go 1.27.3, darwin/arm64, 10 CPUs), not on the machine above, so compare these rows with each other rather than with the rest of the table.
 
-The figures are the overhead around an operation that returns immediately; a network call takes thousands of times longer. `FailureRate` mode reads the clock on every call, which `Failures` mode does not. A limiter reads the clock on every call too, which is most of its cost, and allocates a timer only when a call has to wait. A breaker serializes its bookkeeping through one lock, so under heavy concurrency use one breaker per dependency rather than one for everything. `Timeout` costs what `context.WithTimeout` costs, and a retry allocates its timer only when it has to wait.
+The figures are the overhead around an operation that returns immediately; a network call takes thousands of times longer. `FailureRate` mode reads the clock on every call, which `Failures` mode does not. A limiter reads the clock on every call too, which is most of its cost, and allocates a timer only when a call has to wait. A breaker serializes its bookkeeping through one lock, so under heavy concurrency use one breaker per dependency rather than one for everything. `Timeout` costs what `context.WithTimeout` costs, and a retry allocates its timer only when it has to wait. A `RetryBudget`, an `AdaptiveLimiter` (twice per call, to time it) and a `PeakEWMA` read the clock too, which is most of their cost; an `OutlierDetector` reads it only for ejected keys or with `FailureRate`. An adaptive limiter's slot counter is shared by every call, so under heavy concurrency the calls contend for it, as they do for a bulkhead's.
 
 ## API at a glance
 
@@ -358,7 +479,12 @@ The figures are the overhead around an operation that returns immediately; a net
 | Limit each key separately | `NewKeyedLimiter(LimiterConfig, maxKeys)`, `KeyedLimiter.Do`, `KeyedLimiter.Get`, `KeyedLimiter.Allow` |
 | Hedge a slow call | `Hedge{...}.Do`, `Hedge{...}.Get` |
 | Limit a call's duration | `Timeout(d).Do`, `Timeout(d).Get` |
-| Errors to check | `ErrRejected` (matched by `ErrOpen`, `ErrFull` and `ErrLimited`), `ErrTimeout` |
+| Cap retries to a share of requests | `NewRetryBudget(RetryBudgetConfig)`, `Retry.Budget`, `RetryBudget.Deposit`, `RetryBudget.Withdraw` |
+| Limit concurrency from latency | `NewAdaptiveLimiter(AdaptiveLimiterConfig)`, `AdaptiveLimiter.Do`, `AdaptiveLimiter.Get`, `AdaptiveLimiter.Acquire`, `Permit.Done`, `Permit.Ignore`, `AdaptiveLimiter.Limit` |
+| Shed load on high CPU | `NewShedder(ShedderConfig)`, `Shedder.Allow`, `Shedder.Do`, `Shedder.Get`, `Shedder.Usage`, `Shedder.Close` |
+| Track endpoint latency | `NewPeakEWMA(PeakEWMAConfig)`, `PeakEWMA.Observe`, `PeakEWMA.Value` |
+| Eject failing endpoints | `NewOutlierDetector(OutlierConfig[K])`, `OutlierDetector.Success`, `OutlierDetector.Failure`, `OutlierDetector.Ejected`, `OutlierDetector.Add`, `OutlierDetector.Remove` |
+| Errors to check | `ErrRejected` (matched by `ErrOpen`, `ErrFull`, `ErrLimited` and `ErrOverloaded`), `ErrTimeout` |
 
 The [Go package reference](https://pkg.go.dev/github.com/luminyra/resil) documents the API. Run the [package examples](example_test.go) with `make examples` to try order lookup retries, payment gateway recovery and shipping quotes.
 
@@ -370,4 +496,4 @@ resil follows [semantic versioning](https://semver.org). Until v1.0.0, a minor r
 
 Questions, bug reports and pull requests are welcome. See the [contributing guide](https://github.com/luminyra/.github/blob/main/CONTRIBUTING.md), and report security issues as described in the [security policy](https://github.com/luminyra/.github/blob/main/SECURITY.md).
 
-resil was inspired by [cenkalti/backoff](https://github.com/cenkalti/backoff), [sony/gobreaker](https://github.com/sony/gobreaker) and [failsafe-go](https://failsafe-go.dev). It is released under the [MIT License](LICENSE).
+resil was inspired by [cenkalti/backoff](https://github.com/cenkalti/backoff), [sony/gobreaker](https://github.com/sony/gobreaker) and [failsafe-go](https://failsafe-go.dev). The gateway pieces follow [Netflix concurrency-limits](https://github.com/Netflix/concurrency-limits), [Finagle](https://twitter.github.io/finagle/) and [Envoy](https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/upstream/outlier). It is released under the [MIT License](LICENSE).

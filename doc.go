@@ -24,6 +24,18 @@
 //		return client.FetchUser(ctx, id)
 //	})
 //
+// # Overload protection and load balancing
+//
+// For gateways, proxies and busy servers, a [RetryBudget] caps retries to a
+// share of recent requests, alone or as [Retry.Budget]. An [AdaptiveLimiter]
+// caps calls in flight at a limit it finds from observed latency (Netflix's
+// Gradient2), and a [Shedder] rejects work while the process's CPU usage is
+// above a threshold; both fail fast with [ErrOverloaded], which matches
+// ErrRejected. For load balancers, a [PeakEWMA] tracks an endpoint's latency
+// as Finagle and Linkerd do, and an [OutlierDetector] ejects endpoints that
+// keep failing, with Envoy's semantics: exponential backoff and a cap on the
+// share of endpoints ejected at once.
+//
 // # Combining them
 //
 // The building blocks nest as closures, so the order is visible at the call
@@ -52,6 +64,7 @@
 // A call the caller cancelled is neither retried nor counted by a breaker.
 // Only Hedge starts goroutines, one per call, and waits for all of them
 // before it returns; the other building blocks run operations on the caller's
-// goroutine. Operations must return when their context ends. Time-dependent behavior uses the
+// goroutine. A Shedder samples CPU usage on one goroutine of its own until
+// it is closed. Operations must return when their context ends. Time-dependent behavior uses the
 // [time] package directly, so tests can control it with [testing/synctest].
 package resil

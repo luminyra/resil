@@ -24,8 +24,8 @@ const NoMaxDelay = time.Duration(math.MaxInt64)
 
 // Retry runs an operation again when it fails, waiting longer before each new
 // attempt. The zero value is ready to use: three attempts, waiting 100ms and
-// then 200ms. A Retry holds no state, so one value can be shared by any
-// number of goroutines.
+// then 200ms. A Retry holds no state of its own, so one value can be shared by
+// any number of goroutines; a Budget it points to is shared with it.
 type Retry struct {
 	// Attempts is the total number of attempts, including the first one. One
 	// means no retries. Zero means DefaultAttempts.
@@ -60,10 +60,18 @@ type Retry struct {
 	// for the next one. attempt is the number of the attempt that failed,
 	// starting at 1. It runs on the caller's goroutine.
 	OnRetry func(attempt int, err error, wait time.Duration)
+
+	// Budget, when set, caps retries to a share of recent requests: each
+	// call deposits one request, and each retry must withdraw from the
+	// budget first. When the budget is spent, the call stops retrying and
+	// returns op's last error, as if it had run out of attempts. Share one
+	// [RetryBudget] among every Retry that calls the same dependency.
+	Budget *RetryBudget
 }
 
 // Do calls op until it succeeds, returns an error that should not be retried,
-// or runs out of attempts, and returns op's last error unchanged.
+// or runs out of attempts or retry budget, and returns op's last error
+// unchanged.
 //
 // Do stops waiting as soon as ctx is done. If that happens between attempts,
 // the returned error matches ctx's error, its cause (see
@@ -89,9 +97,15 @@ func (r Retry) Get[T any](ctx context.Context, op func(context.Context) (T, erro
 		return zero, context.Cause(ctx)
 	}
 	attempts := cmp.Or(r.Attempts, DefaultAttempts)
+	if r.Budget != nil {
+		r.Budget.Deposit()
+	}
 	for attempt := 1; ; attempt++ {
 		value, err := op(ctx)
 		if err == nil || attempt >= attempts || ctx.Err() != nil || !r.retryable(err) {
+			return value, err
+		}
+		if r.Budget != nil && !r.Budget.Withdraw() {
 			return value, err
 		}
 		wait := r.Backoff(attempt)

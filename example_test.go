@@ -215,3 +215,97 @@ func ExampleBreaker_recovery() {
 	// half-open → closed
 	// <nil>
 }
+
+func ExampleRetryBudget() {
+	// Retries may add 50% to the requests of the last ten seconds, with no
+	// floor, so a dependency that fails every call sees 1.5 calls per
+	// request instead of 4.
+	budget, err := resil.NewRetryBudget(resil.RetryBudgetConfig{Ratio: 0.5, MinPerSecond: resil.NoMinRetries})
+	if err != nil {
+		panic(err)
+	}
+	retry := resil.Retry{Attempts: 4, Delay: time.Millisecond, Budget: budget}
+	calls := 0
+	for range 4 {
+		_ = retry.Do(context.Background(), func(context.Context) error {
+			calls++
+			return errors.New("503 service unavailable")
+		})
+	}
+	fmt.Println("calls for 4 requests:", calls)
+	// Output: calls for 4 requests: 6
+}
+
+func ExampleAdaptiveLimiter() {
+	limiter, err := resil.NewAdaptiveLimiter(resil.AdaptiveLimiterConfig{InitialLimit: 2})
+	if err != nil {
+		panic(err)
+	}
+	// Where there is no function to wrap, take a permit and release it
+	// when the call ends.
+	first, _ := limiter.Acquire()
+	second, _ := limiter.Acquire()
+	_, ok := limiter.Acquire()
+	fmt.Println("third call admitted:", ok)
+	first.Done()
+	second.Done()
+
+	err = limiter.Do(context.Background(), func(context.Context) error { return nil })
+	fmt.Println(err, limiter.Inflight())
+	// Output:
+	// third call admitted: false
+	// <nil> 0
+}
+
+func ExampleOutlierDetector() {
+	detector, err := resil.NewOutlierDetector(resil.OutlierConfig[string]{
+		ConsecutiveFailures: 3,
+		MaxEjectedFraction:  0.5,
+		OnEject: func(addr string, d time.Duration) {
+			fmt.Println("ejected", addr, "for", d)
+		},
+	})
+	if err != nil {
+		panic(err)
+	}
+	for _, addr := range []string{"10.0.0.1:443", "10.0.0.2:443"} {
+		detector.Add(addr)
+	}
+	for range 3 {
+		detector.Failure("10.0.0.2:443") // connection refused
+	}
+	for _, addr := range []string{"10.0.0.1:443", "10.0.0.2:443"} {
+		fmt.Println(addr, "ejected:", detector.Ejected(addr))
+	}
+	// Output:
+	// ejected 10.0.0.2:443 for 30s
+	// 10.0.0.1:443 ejected: false
+	// 10.0.0.2:443 ejected: true
+}
+
+func ExamplePeakEWMA() {
+	latency, err := resil.NewPeakEWMA(resil.PeakEWMAConfig{Decay: 10 * time.Second})
+	if err != nil {
+		panic(err)
+	}
+	latency.Observe(20 * time.Millisecond)
+	latency.Observe(90 * time.Millisecond) // a slow call raises the average at once
+	latency.Observe(20 * time.Millisecond) // fast calls bring it down over seconds
+	fmt.Println(latency.Value().Round(time.Millisecond))
+	// Output: 90ms
+}
+
+func ExampleShedder() {
+	shedder, err := resil.NewShedder(resil.ShedderConfig{Threshold: 0.9})
+	if err != nil {
+		panic(err)
+	}
+	defer shedder.Close()
+	// In an HTTP handler, answer 503 while the process is out of CPU.
+	if !shedder.Allow() {
+		fmt.Println("503 overloaded")
+		return
+	}
+	fmt.Println("200 OK")
+	// Output: 200 OK
+}

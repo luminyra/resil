@@ -6,6 +6,15 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `RetryBudget` caps retries to a share of recent requests (20% plus 10 a second over 10 seconds by default), as in Finagle, so that retries cannot multiply the load on a failing dependency. Use it alone with `Deposit` and `Withdraw`, or set it as the new `Retry.Budget` field; a `Retry` whose budget is spent returns the last error as if it had run out of attempts.
+- `AdaptiveLimiter` caps calls in flight at a limit it adjusts from observed latency, with Netflix's Gradient2 algorithm. It has `Do` and `Get`, and `Acquire` returns a `Permit` to release with `Done` or `Ignore` where there is no function to wrap. Taking and releasing a slot do not lock or allocate.
+- `Shedder` rejects work while the process's CPU usage, sampled from getrusage on Unix systems and from `runtime/metrics` elsewhere, and smoothed with an exponentially weighted moving average, is above a threshold. `Allow` is one atomic load; `Close` stops the sampling goroutine.
+- `ErrOverloaded`, returned by `AdaptiveLimiter` and `Shedder`. It matches `ErrRejected`, so `Retry` does not retry it and `Breaker` does not count it.
+- `PeakEWMA` tracks an endpoint's latency for load balancers as a lock-free peak exponentially weighted moving average that decays with time, as in Finagle and Linkerd.
+- `OutlierDetector[K]` ejects endpoints after consecutive failures or a failure rate, for a time that doubles with each ejection up to a cap, and never more than a share of endpoints at once, following Envoy's outlier detection. Balancers query it with `Ejected`.
+
 ## [0.4.0] - 2026-12-14
 
 Released as `v0.4.0`.
