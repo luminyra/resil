@@ -500,3 +500,30 @@ func ExampleNewSQLCounterStore() {
 	// attempt 4: total=4 limited=true
 	// swept 1 expired counter, login total=4
 }
+
+// A hook sees each statement of the store, for tracing or metrics. With cask
+// and obs/otelcask, convert the statement to a cask.Statement and pass it to
+// the hook that traces the rest of your queries.
+func ExampleSQLCounterStore_WithHook() {
+	db := sql.OpenDB(&exampleCounterDB{rows: map[string]exampleCounter{}})
+	defer db.Close()
+	store, err := resil.NewSQLCounterStore(db, "")
+	if err != nil {
+		panic(err)
+	}
+	store = store.WithHook(func(ctx context.Context, s resil.SQLStatement) (context.Context, func(error)) {
+		verb, _, _ := strings.Cut(s.SQL, " ")
+		return ctx, func(err error) { fmt.Println(s.Op, verb, s.Table, err) }
+	})
+	ctx := context.Background()
+	if err := store.CreateTable(ctx); err != nil {
+		panic(err)
+	}
+	if _, err := store.Add(ctx, "login:203.0.113.7", 1, time.Minute); err != nil {
+		panic(err)
+	}
+
+	// Output:
+	// exec CREATE resil_counters <nil>
+	// query INSERT resil_counters <nil>
+}

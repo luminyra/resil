@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `SQLCounterStore.WithHook` returns a copy of the store that reports each statement, as a `SQLStatement` with cask's `Op`, `Table` and `SQL` fields, to a `SQLHook`, so a cask hook such as `obs/otelcask`'s can trace the statements that go straight to `database/sql`.
+
 ## [redis 0.1.0] - 2026-12-15
 
 Released as `redis/v0.1.0`.

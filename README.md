@@ -324,6 +324,17 @@ CREATE TABLE IF NOT EXISTS auth.rate_limits (
 
 `Add` is one upsert that returns the new total, and starts a row over once its `expires_ms` (Unix milliseconds, from the process's clock) has passed; `Load` reads the row by its primary key and ignores it once expired. So a call costs one statement, and the first call of a key in a window two, as with any store; set `Batch` to make round trips rarer. Expired rows stay until `DeleteExpired` removes them, which nothing calls for you. The statements run on PostgreSQL and on SQLite 3.35 or later; MySQL lacks `RETURNING`, so implement `CounterStore` there yourself. The table name may carry a schema and must be letters, digits and underscores. Call `Allow` outside a transaction: one that rolls back gives the call back.
 
+The store's statements go straight to `database/sql`, so a hook that your database library runs around its own queries does not see them. `WithHook` returns a copy of the store that reports each statement, as a `SQLStatement` with the same `Op`, `Table` and `SQL` fields as cask's `Statement`, to a `SQLHook`. To trace them with the cask hook from `obs/otelcask`:
+
+```go
+hook := otelcask.Hook(ins) // the cask.Hook your cask.DB uses
+store = store.WithHook(func(ctx context.Context, s resil.SQLStatement) (context.Context, func(error)) {
+	return hook(ctx, cask.Statement{System: "postgresql", Op: s.Op, Table: s.Table, SQL: s.SQL})
+})
+```
+
+A `Load` that finds no row reports no error to the hook.
+
 This replaces a hand-written limiter that keeps a token bucket per key in the database, such as a GCRA `tat` column updated with `INSERT ... ON CONFLICT ... WHERE`, with the store, its cleanup and `SharedLimiter`'s local shortcuts: a key over its limit is rejected without a statement for the rest of the window, and `Failure` decides what happens while the database is down. The counting is not the same, so switching is a choice, not a refactoring:
 
 - GCRA admits a burst and then one call per interval: `Rate: 5, Per: time.Minute, Burst: 5` lets five calls through at once, then one every 12 seconds. A `SharedLimiter` with `Limit: 5, Window: time.Minute` admits five calls in a minute, estimated from two fixed windows: the previous window's count weighted by how much of it still overlaps the last minute, plus the current one's. A key that used its five calls at 00:59 gets almost nothing at 01:00 and its whole limit back by 02:00, where GCRA would give one call back every 12 seconds.
@@ -611,6 +622,7 @@ The figures are the overhead around an operation that returns immediately; a net
 | Limit each key across processes | `NewSharedLimiter(CounterStore, name, SharedLimiterConfig)`, `SharedLimiter.Do`, `SharedLimiter.Get`, `SharedLimiter.Allow`, `NewMemoryCounterStore` |
 | Ban keys that keep misbehaving | `NewBans(BanStore, name, BanConfig)`, `Bans.Violation`, `Bans.Ban`, `Bans.Banned`, `Bans.Unban`, `Bans.Watch`, `Bans.Do`, `Bans.Get`, `NewMemoryBanStore` |
 | Keep shared limits in PostgreSQL or SQLite | `NewSQLCounterStore(db, table)`, `SQLCounterStore.Schema`, `SQLCounterStore.CreateTable`, `SQLCounterStore.DeleteExpired`, `DefaultCounterTable` |
+| Trace or measure the SQL store's statements | `SQLCounterStore.WithHook(SQLHook)`, `SQLStatement` |
 | Choose what happens when a store is down | `StoreFailure`: `FailLocal`, `FailOpen`, `FailClosed` |
 | Keep limits and bans in NATS | `nats.NewCounterStore(ctx, nats.CounterConfig)`, `nats.NewBanStore(ctx, nats.BanConfig)` in `github.com/luminyra/resil/nats` |
 | Keep shared limits in Redis | `redis.Open(redis.Config)`, `redis.NewCounterStore(redis.CounterConfig)`, `CounterStore.Close`, `DefaultPrefix` in `github.com/luminyra/resil/redis` |

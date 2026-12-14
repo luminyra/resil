@@ -227,3 +227,59 @@ func TestNewSQLCounterStore(t *testing.T) {
 		}
 	}
 }
+
+func TestSQLCounterStoreHook(t *testing.T) {
+	fake := &counterDB{}
+	plain, err := NewSQLCounterStore(fake.open(t), "auth.rate_limits")
+	if err != nil {
+		t.Fatal(err)
+	}
+	type ctxKey struct{}
+	type seen struct {
+		stmt   SQLStatement
+		err    error
+		marked bool
+	}
+	var got []seen
+	store := plain.WithHook(func(ctx context.Context, s SQLStatement) (context.Context, func(error)) {
+		i := len(got)
+		got = append(got, seen{stmt: s})
+		return context.WithValue(ctx, ctxKey{}, true), func(err error) { got[i].err = err; got[i].marked = true }
+	})
+	if plain.hook != nil {
+		t.Fatal("WithHook changed the original store")
+	}
+	ctx := t.Context()
+	store.CreateTable(ctx)
+	store.Add(ctx, "k", 1, time.Second)
+	store.Load(ctx, "missing")
+	store.DeleteExpired(ctx)
+	fake.err = errors.New("connection refused")
+	store.Load(ctx, "k")
+
+	want := []struct{ op, sql string }{
+		{"exec", store.schema}, {"query", store.add}, {"query", store.load}, {"exec", store.sweep}, {"query", store.load},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("hook saw %d statements, want %d", len(got), len(want))
+	}
+	for i, w := range want {
+		g := got[i]
+		if g.stmt != (SQLStatement{Op: w.op, Table: "auth.rate_limits", SQL: w.sql}) || !g.marked {
+			t.Errorf("statement %d = %+v, finished %v", i, g.stmt, g.marked)
+		}
+		if wantErr := i == len(want)-1; (g.err != nil) != wantErr {
+			t.Errorf("statement %d reported error %v", i, g.err) // a missing row is no error
+		}
+	}
+
+	// A hook that returns no finish function, and a nil hook, are fine.
+	fake.err = nil
+	quiet := plain.WithHook(func(ctx context.Context, _ SQLStatement) (context.Context, func(error)) { return ctx, nil })
+	if _, err := quiet.Add(ctx, "k", 1, time.Second); err != nil {
+		t.Error(err)
+	}
+	if _, err := store.WithHook(nil).Add(ctx, "k", 1, time.Second); err != nil || len(got) != len(want) {
+		t.Errorf("nil hook: %v, hook saw %d statements", err, len(got))
+	}
+}
