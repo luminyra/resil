@@ -6,6 +6,14 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [redis 0.1.0] - 2026-12-15
+
+Released as `redis/v0.1.0`.
+
+### Added
+
+- `resil/redis`, a module of its own: `NewCounterStore` keeps a `SharedLimiter`'s counters in Redis, or a server that speaks its protocol, through a `go-redis` client. An add is one transaction, and counters expire by themselves. `Open` makes the store and its client from a `Config`, a section of a configuration file.
+
 ## [0.5.0] - 2026-12-14
 
 Released as `v0.5.0` and `nats/v0.1.0`.

@@ -6,7 +6,7 @@ COUNT ?= 6
 COVER_MIN ?= 95
 # internal/integration is a separate module with the database drivers for
 # make integration; it is not part of the checks.
-MODULES := . nats
+MODULES := . nats redis
 
 .DEFAULT_GOAL := help
 .PHONY: help fmt fmt-check tidy vet fix test race cover bench check integration clean
@@ -55,8 +55,8 @@ bench: ## Run benchmarks (BENCH=regexp, COUNT=runs) and save them to bench.txt
 
 check: fmt-check tidy vet fix cover ## Run the same checks as CI
 
-integration: ## Test the NATS stores against nats:2.12 and SQLCounterStore against SQLite and postgres:16 (needs Docker)
+integration: ## Test the NATS and Redis stores and SQLCounterStore against real servers (needs Docker)
 	./scripts/integration.sh
 
 clean: ## Remove files created by cover and bench
-	rm -f coverage.out nats/coverage.out bench.txt
+	rm -f coverage.out nats/coverage.out redis/coverage.out bench.txt

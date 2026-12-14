@@ -9,7 +9,7 @@
 
 resil keeps your program working when the databases, APIs and services it calls do not: it retries calls that failed for a moment, stops calling a dependency that keeps failing, caps how many calls a slow dependency can tie up, keeps calls within a rate limit, sends a backup call when one is slow, and gives up on calls that take too long.
 
-It has six building blocks, `Retry`, `Breaker`, `Bulkhead`, `Limiter` (with `KeyedLimiter` for one limit per caller), `Hedge` and `Timeout`, with the same two methods each, and they nest like ordinary function calls. For proxies, gateways and busy servers it adds the pieces that keep overload from spreading: a `RetryBudget`, an `AdaptiveLimiter`, a CPU `Shedder`, and, for load balancers, `PeakEWMA` latency and an `OutlierDetector`. For anti-abuse controls across many nodes, a `SharedLimiter` keeps per-key limits in a store every process shares, and `Bans` bans keys that keep misbehaving for escalating durations; `SQLCounterStore` keeps the limits in PostgreSQL or SQLite, and [`resil/nats`](nats) keeps both on NATS JetStream.
+It has six building blocks, `Retry`, `Breaker`, `Bulkhead`, `Limiter` (with `KeyedLimiter` for one limit per caller), `Hedge` and `Timeout`, with the same two methods each, and they nest like ordinary function calls. For proxies, gateways and busy servers it adds the pieces that keep overload from spreading: a `RetryBudget`, an `AdaptiveLimiter`, a CPU `Shedder`, and, for load balancers, `PeakEWMA` latency and an `OutlierDetector`. For anti-abuse controls across many nodes, a `SharedLimiter` keeps per-key limits in a store every process shares, and `Bans` bans keys that keep misbehaving for escalating durations; `SQLCounterStore` keeps the limits in PostgreSQL or SQLite, and [`resil/nats`](nats) keeps both on NATS JetStream, and [`resil/redis`](redis) keeps the limits in Redis.
 
 - **Retries with backoff.** Exponential backoff with a cap and jitter, a zero value that is ready to use, and `Stop` for errors that another attempt cannot fix.
 - **Circuit breaking.** Open after N failures in a row or when a failure rate is reached over a sliding window; fail fast with `ErrOpen`; probe once after a cooldown.
@@ -51,10 +51,11 @@ go get github.com/luminyra/resil
 
 resil requires Go 1.27 or later. It uses the standard library and the Luminyra foundation libraries `conc` and `fp`.
 
-`SQLCounterStore`, which keeps `SharedLimiter` counters in PostgreSQL or SQLite, uses `database/sql` only; bring your own driver, such as pgx. The NATS stores for `SharedLimiter` and `Bans` are a module of their own, so that only programs that use them depend on nats.go:
+`SQLCounterStore`, which keeps `SharedLimiter` counters in PostgreSQL or SQLite, uses `database/sql` only; bring your own driver, such as pgx. The NATS stores for `SharedLimiter` and `Bans`, and the Redis store for `SharedLimiter`, are modules of their own, so that only programs that use them depend on nats.go or go-redis:
 
 ```sh
 go get github.com/luminyra/resil/nats
+go get github.com/luminyra/resil/redis
 ```
 
 ## Getting started
@@ -266,6 +267,27 @@ if !sends.Allow(ctx, userID) {
 With `Batch` left at 1, each admitted call is one round trip to the store and the limit is exact. A larger batch books that many calls at once and admits the rest of the batch without a round trip; the price is that a node may hold booked calls it never uses, so with several nodes on one key up to (nodes × (`Batch` − 1)) calls a window go unused. A batch never admits more than the limit. A key over its limit is rejected in the process, without a round trip, for the rest of the window.
 
 `Failure` says what happens while the store cannot be reached, after `StoreTimeout` (100 ms) or an error: `FailLocal`, the default, limits each process on its own, so up to N times the limit gets through N processes meanwhile; `FailOpen` admits every call; `FailClosed` rejects every call with an error that matches `ErrRejected` (not `ErrLimited`) and wraps the store's error. After three failures in a row the store is skipped for a second, so callers do not each wait out the timeout. `OnStoreError` reports each error. `NewMemoryCounterStore` keeps the counters in the process, for tests and single instances.
+
+### Keep shared limits in Redis
+
+With Redis, or a server that speaks its protocol such as Valkey, `redis.Open` takes a `redis.Config`, a section of a configuration file with a `url` and a key `prefix`, and makes the client, which `Close` closes:
+
+```go
+store, err := redis.Open(redis.Config{URL: "redis://:password@redis:6379/0", Prefix: "auth:"})
+if err != nil {
+	return err
+}
+defer store.Close()
+```
+
+A program that has a `go-redis` client already, of a single server, a cluster or sentinels, gives it to `redis.NewCounterStore` instead. Set that client's `ContextTimeoutEnabled`, without which `go-redis` ignores the limiter's `StoreTimeout` and waits its own `ReadTimeout`, 3 seconds, for a server that has stopped answering:
+
+```go
+client := goredis.NewClient(&goredis.Options{Addr: "redis:6379", ContextTimeoutEnabled: true})
+store, err := redis.NewCounterStore(redis.CounterConfig{Client: client, Prefix: "auth:"})
+```
+
+Each counter is a key that expires by itself. `DeleteExpired` does nothing, so that a program can sweep this store as it does a `SQLCounterStore`.
 
 ### Keep shared limits in your database
 
@@ -534,7 +556,7 @@ The breaker moves from open to half-open lazily, on the next call or `State`, so
 
 **Bans** keeps one record per key: the times of recent violations, how many bans are not yet forgiven, and when the latest ban ends. A violation reads the record and writes it back with a compare-and-set on its revision, retrying on a conflict, so processes recording violations of one key at once all count; each write sets the record's TTL to when its last violation stops counting and its last ban is forgiven, so the store forgets keys by itself. A violation while a ban is in force is ignored, as is any violation the process already knows to be banned, without a round trip. `Watch` reads every record, then follows changes, and ignores changes older than what it has already applied.
 
-**resil/nats** implements `CounterStore` on a JetStream stream with `AllowMsgCounter`, which needs NATS Server 2.12: each counter is a subject with only its latest message (`MaxMsgsPerSubject: 1`), an add is a publish with a `Nats-Incr` header whose acknowledgement carries the new total, and a read is a direct get of the subject's last message. Counter streams cannot use per-message TTLs, so the stream's `MaxAge` (twice `MaxWindow`, plus a second) drops old windows; give limits with very different windows stores of their own. `BanStore` is a key-value bucket with per-key TTLs (`LimitMarkerTTL`, NATS Server 2.11): records are JSON, writes compare the key's revision, `Unban` purges the key, and `Watch` is a key watcher. Run `make integration` to test both against a disposable `nats:2.12` container.
+**resil/nats** implements `CounterStore` on a JetStream stream with `AllowMsgCounter`, which needs NATS Server 2.12: each counter is a subject with only its latest message (`MaxMsgsPerSubject: 1`), an add is a publish with a `Nats-Incr` header whose acknowledgement carries the new total, and a read is a direct get of the subject's last message. Counter streams cannot use per-message TTLs, so the stream's `MaxAge` (twice `MaxWindow`, plus a second) drops old windows; give limits with very different windows stores of their own. `BanStore` is a key-value bucket with per-key TTLs (`LimitMarkerTTL`, NATS Server 2.11): records are JSON, writes compare the key's revision, `Unban` purges the key, and `Watch` is a key watcher. Run `make integration` to test both against a disposable `nats:2.12` container, and `resil/redis` against a `redis:8` one.
 
 **SQLCounterStore** keeps one row per counter with an expiry in Unix milliseconds. `Add` is `INSERT ... ON CONFLICT (counter_key) DO UPDATE SET total = CASE WHEN cur.expires_ms <= now THEN EXCLUDED.total ELSE cur.total + EXCLUDED.total END, ... RETURNING total`, so concurrent adds to a counter serialize on its row lock and each gets its own total, and an expired row starts over in the same statement. Expiry is rounded up to the millisecond and computed on the caller's clock, since the SQL has to run on PostgreSQL and SQLite alike, which have no common clock function. `make integration` runs the store, including two limiters sharing a table and concurrent adds, against SQLite and a disposable PostgreSQL 16 container; the drivers live in the separate `internal/integration` module, so resil depends on neither.
 
@@ -591,6 +613,7 @@ The figures are the overhead around an operation that returns immediately; a net
 | Keep shared limits in PostgreSQL or SQLite | `NewSQLCounterStore(db, table)`, `SQLCounterStore.Schema`, `SQLCounterStore.CreateTable`, `SQLCounterStore.DeleteExpired`, `DefaultCounterTable` |
 | Choose what happens when a store is down | `StoreFailure`: `FailLocal`, `FailOpen`, `FailClosed` |
 | Keep limits and bans in NATS | `nats.NewCounterStore(ctx, nats.CounterConfig)`, `nats.NewBanStore(ctx, nats.BanConfig)` in `github.com/luminyra/resil/nats` |
+| Keep shared limits in Redis | `redis.Open(redis.Config)`, `redis.NewCounterStore(redis.CounterConfig)`, `CounterStore.Close`, `DefaultPrefix` in `github.com/luminyra/resil/redis` |
 | Hedge a slow call | `Hedge{...}.Do`, `Hedge{...}.Get` |
 | Limit a call's duration | `Timeout(d).Do`, `Timeout(d).Get` |
 | Cap retries to a share of requests | `NewRetryBudget(RetryBudgetConfig)`, `Retry.Budget`, `RetryBudget.Deposit`, `RetryBudget.Withdraw` |
