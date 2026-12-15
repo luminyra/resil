@@ -1,4 +1,4 @@
-<img align="right" src="https://images.luminyra.dev/luminyra/github/resil/logo.webp" alt="A spring-return circuit breaker with a coral lever and separated copper contacts." width="96" height="96">
+<img align="right" src="https://images.luminyra.dev/luminyra/github/resil/logo-v5.webp" alt="An open spring-loaded circuit breaker." width="96" height="96">
 
 # resil
 
