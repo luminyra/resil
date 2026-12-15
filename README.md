@@ -240,7 +240,7 @@ A `LimiterConfig` reads and writes a short text form, so it can sit in a configu
 
 ```go
 type Config struct {
-	PerClient resil.LimiterConfig `yaml:"per_client" env:"PER_CLIENT" default:"60/1m burst=30"`
+	PerClient resil.LimiterConfig `toml:"per_client" env:"PER_CLIENT" default:"60/1m burst=30"`
 }
 ```
 

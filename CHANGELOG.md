@@ -6,6 +6,14 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [redis 0.2.0] - 2026-12-16
+
+Released as `redis/v0.2.0`.
+
+### Changed
+
+- redis: `Config` carries `toml` tags instead of `yaml` tags, so services load it from TOML files with `github.com/luminyra/codec/toml` and `conf`.
+
 ## [0.6.1] - 2026-12-15
 
 Released as `v0.6.1`.

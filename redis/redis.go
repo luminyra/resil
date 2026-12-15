@@ -36,9 +36,9 @@ type Config struct {
 	// URL is the server's, such as redis://:password@localhost:6379/0, or
 	// rediss:// for TLS. It may carry go-redis's options in its query. Empty
 	// names no server, which a program with another store may offer.
-	URL string `yaml:"url" json:"url" secret:"true" usage:"redis:// or rediss:// URL; empty uses no Redis"`
+	URL string `toml:"url" json:"url" secret:"true" usage:"redis:// or rediss:// URL; empty uses no Redis"`
 	// Prefix starts every key the store writes. Empty selects DefaultPrefix.
-	Prefix string `yaml:"prefix" json:"prefix" usage:"start of every key written to Redis"`
+	Prefix string `toml:"prefix" json:"prefix" usage:"start of every key written to Redis"`
 }
 
 // Validate reports a URL that go-redis cannot read. The error leaves the URL
