@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-15
+
+Released as `v0.6.1`.
+
 - Make adaptive permits release their slot and record a latency sample at most once, even across copies.
 
 ## [0.6.0] - 2026-12-15
