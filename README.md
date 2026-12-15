@@ -407,7 +407,7 @@ err = limiter.Do(ctx, func(ctx context.Context) error {
 })
 ```
 
-Where there is no function to wrap, such as in a proxy that streams a response, take a permit and release it when the call ends. `Done` records the latency; `Ignore` releases without recording, for calls the client cancelled:
+Where there is no function to wrap, such as in a proxy that streams a response, take a permit and release it when the call ends. Only the first call to `Done` or `Ignore` takes effect, including across copies. `Done` records the latency; `Ignore` releases without recording, for calls the client cancelled:
 
 ```go
 permit, ok := limiter.Acquire()
@@ -592,9 +592,9 @@ Measured with the benchmarks in this repository (`make bench`; Go 1.27.4, linux/
 | `Hedge.Do`, first call succeeds | 0.7 µs | 9 |
 | `RetryBudget.Deposit` ¹ | 23 ns | 0 |
 | `RetryBudget.Withdraw` ¹ | 33 ns | 0 |
-| `AdaptiveLimiter.Acquire` and `Permit.Done` ¹ | 31 ns | 0 |
-| `AdaptiveLimiter.Do` ¹ | 45 ns | 0 |
-| `AdaptiveLimiter` from 10 goroutines at once ¹ | 300 ns per call | 0 |
+| `AdaptiveLimiter.Acquire` and `Permit.Done` ² | 36 ns | 1 |
+| `AdaptiveLimiter.Do` ² | 40 ns | 1 |
+| `AdaptiveLimiter` from 10 goroutines at once ² | 268 ns per call | 1 |
 | `Shedder.Allow` from 10 goroutines at once ¹ | 0.2 ns per call | 0 |
 | `PeakEWMA.Observe` ¹ | 49 ns | 0 |
 | `PeakEWMA.Value` ¹ | 47 ns | 0 |
@@ -602,6 +602,8 @@ Measured with the benchmarks in this repository (`make bench`; Go 1.27.4, linux/
 | `OutlierDetector.Success`, 64 keys ¹ | 12 ns | 0 |
 
 ¹ Measured on an Apple M4 (Go 1.27.3, darwin/arm64, 10 CPUs), not on the machine above, so compare these rows with each other rather than with the rest of the table.
+
+² Measured on an Apple M4 with Go 1.27.5, darwin/arm64 and 10 CPUs. Each acquired permit allocates a shared release flag.
 
 The figures are the overhead around an operation that returns immediately; a network call takes thousands of times longer. `FailureRate` mode reads the clock on every call, which `Failures` mode does not. A limiter reads the clock on every call too, which is most of its cost, and allocates a timer only when a call has to wait. A breaker serializes its bookkeeping through one lock, so under heavy concurrency use one breaker per dependency rather than one for everything. `Timeout` costs what `context.WithTimeout` costs, and a retry allocates its timer only when it has to wait. A `RetryBudget`, an `AdaptiveLimiter` (twice per call, to time it) and a `PeakEWMA` read the clock too, which is most of their cost; an `OutlierDetector` reads it only for ejected keys or with `FailureRate`. An adaptive limiter's slot counter is shared by every call, so under heavy concurrency the calls contend for it, as they do for a bulkhead's.
 

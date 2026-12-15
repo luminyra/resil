@@ -168,11 +168,12 @@ func (l *AdaptiveLimiter) Limit() int { return int(l.limit.Load()) }
 func (l *AdaptiveLimiter) Inflight() int { return int(l.inflight.Load()) }
 
 // Permit is a slot in an [AdaptiveLimiter], taken with
-// [AdaptiveLimiter.Acquire]. Release it exactly once, with Done or Ignore.
+// [AdaptiveLimiter.Acquire]. Only the first Done or Ignore releases it, even across copies.
 // The zero Permit, returned when Acquire fails, ignores both.
 type Permit struct {
-	l     *AdaptiveLimiter
-	start int64
+	released *atomic.Bool
+	l        *AdaptiveLimiter
+	start    int64
 }
 
 // Acquire takes a slot and reports true if fewer calls than the limit are in
@@ -186,7 +187,7 @@ func (l *AdaptiveLimiter) Acquire() (Permit, bool) {
 		}
 		if l.inflight.CompareAndSwap(n, n+1) {
 			storeMax(&l.peak, n+1)
-			return Permit{l: l, start: l.now()}, true
+			return Permit{l: l, start: l.now(), released: new(atomic.Bool)}, true
 		}
 	}
 }
@@ -197,7 +198,7 @@ func (l *AdaptiveLimiter) Acquire() (Permit, bool) {
 // the dependency is overloaded.
 func (p Permit) Done() {
 	l := p.l
-	if l == nil {
+	if l == nil || p.released.Swap(true) {
 		return
 	}
 	now := l.now()
@@ -213,7 +214,7 @@ func (p Permit) Done() {
 // latency says nothing about the dependency, such as one the caller
 // cancelled or one rejected before it was sent.
 func (p Permit) Ignore() {
-	if p.l != nil {
+	if p.l != nil && !p.released.Swap(true) {
 		p.l.inflight.Add(-1)
 	}
 }

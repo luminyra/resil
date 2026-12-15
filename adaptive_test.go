@@ -221,3 +221,21 @@ func BenchmarkAdaptiveLimiter(b *testing.B) {
 		})
 	})
 }
+
+func TestPermitReleasedOnce(t *testing.T) {
+	l := mustAdaptive(t, AdaptiveLimiterConfig{})
+	for _, ignore := range []bool{false, true} {
+		p, _ := l.Acquire()
+		copy := p
+		if ignore {
+			copy.Ignore()
+		} else {
+			copy.Done()
+		}
+		p.Done()
+		p.Ignore()
+		if l.Inflight() != 0 {
+			t.Fatal(l.Inflight())
+		}
+	}
+}

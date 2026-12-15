@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file. The format
 is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this
 project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+- Make adaptive permits release their slot and record a latency sample at most once, even across copies.
+
 ## [0.6.0] - 2026-12-15
 
 Released as `v0.6.0`.
