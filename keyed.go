@@ -104,15 +104,11 @@ func (k *KeyedLimiter) wait(ctx context.Context, key string) error {
 	if d == 0 {
 		return nil
 	}
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-timer.C:
-		return nil
-	case <-ctx.Done():
+	if !Sleep(ctx, d) {
 		k.refund(key)
 		return context.Cause(ctx)
 	}
+	return nil
 }
 
 func (k *KeyedLimiter) reserve(key string, maxWait time.Duration) (time.Duration, bool) {

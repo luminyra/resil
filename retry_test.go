@@ -286,11 +286,11 @@ func TestRetryDefaultMaxDelay(t *testing.T) {
 func TestRetryZeroWaitChecksContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if sleep(ctx, 0) {
-		t.Fatal("sleep(0) with an ended context reported success")
+	if Sleep(ctx, 0) {
+		t.Fatal("Sleep(0) with an ended context reported success")
 	}
-	if !sleep(t.Context(), 0) {
-		t.Fatal("sleep(0) with a live context reported failure")
+	if !Sleep(t.Context(), 0) {
+		t.Fatal("Sleep(0) with a live context reported failure")
 	}
 }
 

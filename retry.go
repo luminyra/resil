@@ -112,7 +112,7 @@ func (r Retry) Get[T any](ctx context.Context, op func(context.Context) (T, erro
 		if r.OnRetry != nil {
 			r.OnRetry(attempt, err, wait)
 		}
-		if !sleep(ctx, wait) {
+		if !Sleep(ctx, wait) {
 			return value, &interruptedError{ctxErr: ctx.Err(), cause: context.Cause(ctx), last: err, attempts: attempt}
 		}
 	}
@@ -183,8 +183,31 @@ func (r Retry) wait(attempt int) time.Duration {
 	return time.Duration(delay)
 }
 
-// sleep waits for d and reports false if ctx ended first.
-func sleep(ctx context.Context, d time.Duration) bool {
+// Wait sleeps for [Retry.Backoff] of attempt, the number of the failed
+// attempt counting from one, and reports whether it slept the whole time:
+// false means ctx ended first, or had already ended. It is the wait of
+// [Retry.Do] for loops that retry by themselves, such as watches that
+// reconnect forever:
+//
+//	for attempt := 1; ; attempt++ {
+//		err := watch(ctx)
+//		...
+//		if !retry.Wait(ctx, attempt) {
+//			return context.Cause(ctx)
+//		}
+//	}
+//
+// Wait ignores Attempts, Retryable, OnRetry and Budget, and does not
+// validate the Retry; see [Retry.Validate].
+func (r Retry) Wait(ctx context.Context, attempt int) bool {
+	return Sleep(ctx, r.Backoff(attempt))
+}
+
+// Sleep waits for d with a timer and reports whether it slept the whole
+// time: false means ctx ended first. With d zero or negative, Sleep returns
+// at once and reports whether ctx is still live. Unlike a select on
+// [time.After], it releases its timer when ctx ends.
+func Sleep(ctx context.Context, d time.Duration) bool {
 	if d <= 0 {
 		return ctx.Err() == nil
 	}

@@ -121,6 +121,42 @@ func ExampleRetry() {
 	// order 42: 3 items <nil>
 }
 
+func ExampleRetry_Wait() {
+	// A watch reconnects forever, so it waits between attempts itself.
+	retry := resil.Retry{Delay: time.Millisecond, MaxDelay: 10 * time.Millisecond}
+	ctx := context.Background()
+	failures := 0
+	for {
+		if failures < 2 { // the watch fails twice, then ends cleanly
+			failures++
+			fmt.Println("watch failed, attempt", failures)
+			if !retry.Wait(ctx, failures) {
+				return
+			}
+			continue
+		}
+		fmt.Println("watch ended")
+		return
+	}
+	// Output:
+	// watch failed, attempt 1
+	// watch failed, attempt 2
+	// watch ended
+}
+
+func ExampleParseRetryAfter() {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	for _, header := range []string{"120", "Fri, 18 Dec 2026 12:00:30 GMT", "-5", ""} {
+		wait, ok := resil.ParseRetryAfter(header, now)
+		fmt.Printf("%q: %v %v\n", header, wait, ok)
+	}
+	// Output:
+	// "120": 2m0s true
+	// "Fri, 18 Dec 2026 12:00:30 GMT": 30s true
+	// "-5": 0s false
+	// "": 0s false
+}
+
 func ExampleStop() {
 	errNotFound := errors.New("order not found")
 	attempts := 0

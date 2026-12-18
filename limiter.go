@@ -184,15 +184,11 @@ func (l *Limiter) wait(ctx context.Context) error {
 	if d == 0 {
 		return nil
 	}
-	timer := time.NewTimer(d)
-	defer timer.Stop()
-	select {
-	case <-timer.C:
-		return nil
-	case <-ctx.Done():
+	if !Sleep(ctx, d) {
 		l.refund()
 		return context.Cause(ctx)
 	}
+	return nil
 }
 
 // waitLimit returns how long a call may wait for a token: maxWait, or less

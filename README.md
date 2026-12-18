@@ -143,6 +143,26 @@ When a service restarts, every client that was talking to it fails at once, and 
 resil.Retry{Attempts: 8, Delay: 100 * time.Millisecond, MaxDelay: 5 * time.Second, Jitter: 0.5}
 ```
 
+### Wait between attempts in your own loop
+
+A loop that retries by itself, such as a watch that reconnects forever, can still use a `Retry`'s backoff: `Wait` sleeps `Backoff(attempt)` on a timer and reports false as soon as the context ends. `Sleep(ctx, d)` does the same for a wait you computed yourself:
+
+```go
+for attempt := 1; ; attempt++ {
+	if err := watch(ctx); err == nil {
+		attempt = 0
+		continue
+	}
+	if !retry.Wait(ctx, attempt) {
+		return context.Cause(ctx)
+	}
+}
+```
+
+### Honor a server's Retry-After
+
+`ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now())` reads the header as delay-seconds or an HTTP date (RFC 9110). It rejects anything but plain digits or one of the three date formats, so negative or fractional delays are malformed; a date in the past means retry now; a delay too long for a `time.Duration` is capped instead of overflowing. It sets no limit of its own, so cap the wait at what you are willing to honor.
+
 ### Fail fast while a dependency is down
 
 A `Breaker` counts failures and, once it has seen enough, rejects calls with `ErrOpen` without making them. After `Cooldown` it lets one probe through: success closes it, failure opens it for another cooldown. Create one per dependency and share it:
@@ -613,6 +633,8 @@ The figures are the overhead around an operation that returns immediately; a net
 | --- | --- |
 | Retry with backoff | `Retry{...}.Do`, `Retry{...}.Get` |
 | Never retry an error | `Stop(err)`, `Retry.Retryable` |
+| Wait out a backoff in your own loop | `Retry.Wait(ctx, attempt)`, `Retry.Backoff`, `Sleep(ctx, d)` |
+| Read a Retry-After header | `ParseRetryAfter(value, now)` |
 | Create a circuit breaker | `NewBreaker(BreakerConfig)` |
 | Call through a breaker | `Breaker.Do`, `Breaker.Get`, `Breaker.State` |
 | Create a bulkhead | `NewBulkhead(BulkheadConfig)` |

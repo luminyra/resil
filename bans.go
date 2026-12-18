@@ -592,7 +592,7 @@ func (b *Bans) write(ctx context.Context, store BanStore, guard *storeGuard, sk 
 			return err
 		})
 		if errors.Is(err, ErrStoreConflict) {
-			if !sleep(ctx, conflictPause(attempt)) {
+			if !Sleep(ctx, conflictPause(attempt)) {
 				return time.Time{}, time.Time{}, 0, context.Cause(ctx)
 			}
 			continue

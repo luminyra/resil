@@ -17,6 +17,10 @@
 // [Timeout] limits how long a call may take, and reports [ErrTimeout] when its
 // own deadline fires rather than the caller's.
 //
+// Loops that retry by themselves wait out a Retry's backoff with
+// [Retry.Wait], or any wait with [Sleep], and [ParseRetryAfter] reads a
+// server's Retry-After header.
+//
 // All six have the same two methods: Do for operations that return only an
 // error, and Get, a generic method, for operations that also return a value:
 //

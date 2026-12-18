@@ -6,6 +6,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `Retry.Wait(ctx, attempt) bool` sleeps `Retry.Backoff(attempt)` on a timer and reports false when the context ends first, for loops that retry by themselves, such as watches that reconnect forever.
+- `Sleep(ctx, d) bool` waits for a duration on a timer, released when the context ends, and reports whether it slept the whole time. `Retry`, `Limiter`, `KeyedLimiter` and `Bans` wait with it.
+- `ParseRetryAfter(value, now) (time.Duration, bool)` parses a Retry-After header per RFC 9110: delay-seconds as plain ASCII digits only, so signs, fractions and units are rejected; IMF-fixdate, RFC 850 and asctime dates; a past date gives a zero wait; a delay too long for a `time.Duration` is capped rather than overflowing. No other limit is applied.
+
 ## [0.6.2] - 2026-12-18
 
 Released as `v0.6.2`.
