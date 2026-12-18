@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-18
+
+Released as `v0.7.0`.
+
 ### Added
 
 - `Retry.Wait(ctx, attempt) bool` sleeps `Retry.Backoff(attempt)` on a timer and reports false when the context ends first, for loops that retry by themselves, such as watches that reconnect forever.
