@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-18
+
+Released as `v0.6.2`.
+
 ### Changed
 
 - `Timeout` recognizes its own timeout cause with `errors.Is` rather than `==`; behavior is unchanged.
