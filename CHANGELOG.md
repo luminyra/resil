@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- `Timeout` recognizes its own timeout cause with `errors.Is` rather than `==`; behavior is unchanged.
+
 ## [redis 0.2.0] - 2026-12-16
 
 Released as `redis/v0.2.0`.

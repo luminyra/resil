@@ -45,7 +45,7 @@ func (t Timeout) Get[T any](ctx context.Context, op func(context.Context) (T, er
 	tctx, cancel := context.WithTimeoutCause(ctx, d, ErrTimeout)
 	defer cancel()
 	value, err := op(tctx)
-	if err != nil && ctx.Err() == nil && context.Cause(tctx) == ErrTimeout {
+	if err != nil && ctx.Err() == nil && errors.Is(context.Cause(tctx), ErrTimeout) {
 		err = &timeoutError{after: d, err: err}
 	}
 	return value, err

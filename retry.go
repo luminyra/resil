@@ -213,6 +213,8 @@ func (e *interruptedError) Error() string {
 }
 
 func (e *interruptedError) Unwrap() []error {
+	// Identity, not errors.Is: a cause that wraps the context's error is
+	// still a separate error to match.
 	if e.cause == e.ctxErr {
 		return []error{e.ctxErr, e.last}
 	}
