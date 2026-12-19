@@ -6,6 +6,14 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [redis 0.2.1, nats 0.1.1] - 2026-12-19
+
+Released as `redis/v0.2.1`, `nats/v0.1.1`.
+
+### Changed
+
+- redis and nats require resil v0.7.0, and redis veto v0.3.2.
+
 ## [0.7.0] - 2026-12-18
 
 Released as `v0.7.0`.
