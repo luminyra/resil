@@ -3,7 +3,7 @@ module github.com/luminyra/resil/nats
 go 1.27.0
 
 require (
-	github.com/luminyra/resil v0.6.1
+	github.com/luminyra/resil v0.7.0
 	github.com/nats-io/nats.go v1.56.0
 )
 
