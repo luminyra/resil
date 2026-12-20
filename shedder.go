@@ -16,8 +16,10 @@ import (
 // sampled every 250ms.
 type ShedderConfig struct {
 	// Threshold is the CPU usage, as a share of the CPU time available to
-	// the process (GOMAXPROCS × wall time), above which work is rejected. It
-	// must be in (0, 1]. Zero means 0.9.
+	// the process, above which work is rejected. The time available is the
+	// wall time times GOMAXPROCS or, on Linux, the cgroup CPU limit if that
+	// is lower, as for a container limited to a fraction of a CPU, where Go
+	// sets GOMAXPROCS to at least 2. It must be in (0, 1]. Zero means 0.9.
 	Threshold float64
 
 	// Interval is how often CPU usage is sampled. Zero means 250ms.

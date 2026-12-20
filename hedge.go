@@ -66,6 +66,8 @@ func (h Hedge) Validate() error {
 // its error is not worth another call (see Hedge.Retryable): then Do
 // cancels the other calls and returns that error.
 //
+// If ctx has already ended, Do returns its cause without calling op.
+//
 // Each call runs on its own goroutine with a context that ends when the
 // hedge is done. If a call panics, the other calls are cancelled and Do
 // re-panics with a [conc.Panic] holding the original value and stack once
@@ -84,6 +86,10 @@ func (h Hedge) Get[T any](ctx context.Context, op func(context.Context) (T, erro
 	if err := h.Validate(); err != nil {
 		var zero T
 		return zero, err
+	}
+	if ctx.Err() != nil {
+		var zero T
+		return zero, context.Cause(ctx)
 	}
 	type outcome struct {
 		value T

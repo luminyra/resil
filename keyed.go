@@ -33,6 +33,7 @@ type KeyedLimiter struct {
 	mu      sync.Mutex
 	buckets map[string]*list.Element // of *keyedBucket
 	recent  list.List                // most recently used first
+	gens    uint64                   // generations handed out to buckets
 }
 
 // MaxKeyBytes is the longest key a [KeyedLimiter] stores as it is. Longer
@@ -53,6 +54,7 @@ func bucketKey(key string) string {
 type keyedBucket struct {
 	key string
 	tat time.Time
+	gen uint64 // tells a bucket from a later one for the same key
 }
 
 // NewKeyedLimiter returns a KeyedLimiter that applies cfg to each key and
@@ -88,7 +90,7 @@ func (k *KeyedLimiter) Get[T any](ctx context.Context, key string, op func(conte
 // Allow takes a token from key's bucket and reports true if one is available
 // now, without waiting, like [Limiter.Allow].
 func (k *KeyedLimiter) Allow(key string) bool {
-	_, ok := k.reserve(bucketKey(key), 0)
+	_, _, ok := k.reserve(bucketKey(key), 0)
 	return ok
 }
 
@@ -97,7 +99,7 @@ func (k *KeyedLimiter) wait(ctx context.Context, key string) error {
 		return context.Cause(ctx)
 	}
 	key = bucketKey(key)
-	d, ok := k.reserve(key, waitLimit(ctx, k.maxWait))
+	d, gen, ok := k.reserve(key, waitLimit(ctx, k.maxWait))
 	if !ok {
 		return ErrLimited
 	}
@@ -105,13 +107,15 @@ func (k *KeyedLimiter) wait(ctx context.Context, key string) error {
 		return nil
 	}
 	if !Sleep(ctx, d) {
-		k.refund(key)
+		k.refund(key, gen)
 		return context.Cause(ctx)
 	}
 	return nil
 }
 
-func (k *KeyedLimiter) reserve(key string, maxWait time.Duration) (time.Duration, bool) {
+// reserve books a token from key's bucket and returns how long to wait for
+// it and the bucket's generation, for refund.
+func (k *KeyedLimiter) reserve(key string, maxWait time.Duration) (time.Duration, uint64, bool) {
 	now := time.Now()
 	k.mu.Lock()
 	defer k.mu.Unlock()
@@ -124,20 +128,21 @@ func (k *KeyedLimiter) reserve(key string, maxWait time.Duration) (time.Duration
 		if ok {
 			b.tat = tat
 		}
-		return d, ok
+		return d, b.gen, ok
 	}
 	tat, d, ok := k.rate.book(time.Time{}, now, maxWait)
 	if !ok {
-		return 0, false
+		return 0, 0, false
 	}
 	e := k.evict(now)
 	if e == nil {
 		e = k.recent.PushFront(&keyedBucket{})
 	}
 	b := e.Value.(*keyedBucket)
-	b.key, b.tat = key, tat
+	k.gens++
+	b.key, b.tat, b.gen = key, tat, k.gens
 	k.buckets[key] = e
-	return d, true
+	return d, b.gen, true
 }
 
 // evict makes room for a new bucket and returns a forgotten bucket's
@@ -168,12 +173,13 @@ func (k *KeyedLimiter) evict(now time.Time) *list.Element {
 	return spare
 }
 
-// refund returns the token of a call that gave up waiting. A bucket that
-// was forgotten meanwhile is already full.
-func (k *KeyedLimiter) refund(key string) {
+// refund returns the token of a call that gave up waiting to the bucket of
+// generation gen. A bucket that was forgotten meanwhile was full when it
+// went, and a new bucket for the same key never had the token.
+func (k *KeyedLimiter) refund(key string, gen uint64) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if e, ok := k.buckets[key]; ok {
+	if e, ok := k.buckets[key]; ok && e.Value.(*keyedBucket).gen == gen {
 		b := e.Value.(*keyedBucket)
 		b.tat = b.tat.Add(-k.rate.interval)
 	}

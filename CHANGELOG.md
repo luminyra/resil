@@ -6,6 +6,26 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- nats: the conflict check uses `errors.AsType`. No behavior change.
+
+## [0.7.1] - 2026-12-20
+
+Released as `v0.7.1`.
+
+### Fixed
+
+- `Shedder` adds up the CPU time available sample by sample instead of multiplying the time since start by the current `GOMAXPROCS`. Since Go 1.25 the runtime changes `GOMAXPROCS` when a container's CPU limit changes: a lower value froze the shedding state until the old total was caught up, and a higher one pulled the average towards zero.
+- `Shedder` on Linux measures usage against the cgroup CPU limit when it is lower than `GOMAXPROCS`. Go rounds a fractional limit up to at least 2, so in a container limited to one CPU or less the default 0.9 threshold could never be reached.
+- `KeyedLimiter` no longer refunds the token of a call that gave up waiting to a new bucket for the same key, made after its own bucket was evicted.
+- `Hedge.Do` and `Hedge.Get` return the cause of an already ended context without calling the operation, like the other building blocks.
+- Store calls made by `SharedLimiter` and `Bans` time out with a cause, `resil: store call timed out`, which still matches `context.DeadlineExceeded`.
+
+### Changed
+
+- `make tidy` and `make vet` also cover the `internal/integration` module.
+
 ## [redis 0.2.1, nats 0.1.1] - 2026-12-19
 
 Released as `redis/v0.2.1`, `nats/v0.1.1`.

@@ -464,3 +464,16 @@ func TestStoreFailureText(t *testing.T) {
 		t.Fatalf("String = %q", s)
 	}
 }
+
+func TestStoreGuardTimeoutCause(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		g := newStoreGuard(50*time.Millisecond, nil)
+		err := g.do(t.Context(), func(ctx context.Context) error {
+			<-ctx.Done()
+			return context.Cause(ctx)
+		})
+		if !errors.Is(err, errStoreTimeout) || !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("got %v, want the store timeout cause matching DeadlineExceeded", err)
+		}
+	})
+}

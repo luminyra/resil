@@ -5,8 +5,10 @@ BENCH ?= .
 COUNT ?= 6
 COVER_MIN ?= 95
 # internal/integration is a separate module with the database drivers for
-# make integration; it is not part of the checks.
+# make integration: its tests need Docker, so it is tidied and vetted but not
+# tested by make check.
 MODULES := . nats redis
+ALL_MODULES := $(MODULES) internal/integration
 
 .DEFAULT_GOAL := help
 .PHONY: help fmt fmt-check tidy vet fix test race cover bench check integration clean
@@ -25,10 +27,10 @@ fmt-check: ## Fail if a Go file is not formatted
 	@files="$$(gofmt -l .)"; if [ -n "$$files" ]; then echo "not formatted (run make fmt):"; echo "$$files"; exit 1; fi
 
 tidy: ## Fail if go.mod or go.sum need tidying, in every module
-	$(call in_modules,$(GO) mod tidy -diff)
+	@set -e; for module in $(ALL_MODULES); do (cd "$$module" && $(GO) mod tidy -diff); done
 
 vet: ## Run go vet in every module
-	$(call in_modules,$(GO) vet ./...)
+	@set -e; for module in $(ALL_MODULES); do (cd "$$module" && $(GO) vet ./...); done
 
 fix: ## Fail if go fix would change a file in any module (the CI gate)
 	@status=0; for mod in $$(find . -name go.mod -not -path './.git/*' | sort); do \

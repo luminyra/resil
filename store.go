@@ -109,6 +109,11 @@ const (
 // failures.
 var errStoreSkipped = errors.New("resil: store skipped after repeated failures")
 
+// errStoreTimeout is the cause of the context of a store call that ran out
+// of time, so that a store that reports context.Cause says which deadline
+// passed. It matches context.DeadlineExceeded.
+var errStoreTimeout = fmt.Errorf("resil: store call timed out: %w", context.DeadlineExceeded)
+
 // storeGuard calls a shared store with a timeout behind a breaker.
 type storeGuard struct {
 	breaker *Breaker
@@ -133,7 +138,7 @@ func newStoreGuard(timeout time.Duration, onError func(error)) *storeGuard {
 // conflict.
 func (g *storeGuard) do(ctx context.Context, op func(context.Context) error) error {
 	err := g.breaker.Do(ctx, func(ctx context.Context) error {
-		ctx, cancel := context.WithTimeout(ctx, g.timeout)
+		ctx, cancel := context.WithTimeoutCause(ctx, g.timeout, errStoreTimeout)
 		defer cancel()
 		return op(ctx)
 	})

@@ -119,10 +119,32 @@ func TestKeyedLimiterDoWaitsAndRefunds(t *testing.T) {
 
 func TestKeyedLimiterRefundAfterForget(t *testing.T) {
 	k := mustKeyed(t, LimiterConfig{Rate: 1}, 1)
-	k.refund("missing") // a forgotten bucket is full; nothing to return
+	k.refund("missing", 1) // a forgotten bucket is full; nothing to return
 	if len(k.buckets) != 0 {
 		t.Fatal("refund created a bucket")
 	}
+}
+
+// A call that gives up after its key's bucket was evicted and made again
+// must not return its token to the new bucket, which never had it.
+func TestKeyedLimiterRefundSkipsNewBucket(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		k := mustKeyed(t, LimiterConfig{Rate: 1, MaxWait: time.Hour}, 1)
+		k.Allow("a")
+		ctx, cancel := context.WithCancel(t.Context())
+		done := make(chan error)
+		go func() { done <- k.Do(ctx, "a", func(context.Context) error { return nil }) }()
+		synctest.Wait() // waiting for a's next token
+		k.Allow("b")    // evicts a, the only bucket
+		k.Allow("a")    // a new bucket for a, its one token taken
+		cancel()
+		if err := <-done; !errors.Is(err, context.Canceled) {
+			t.Fatalf("got %v, want the context's error", err)
+		}
+		if k.Allow("a") {
+			t.Fatal("the abandoned call refunded a token to a bucket that never had it")
+		}
+	})
 }
 
 func TestKeyedLimiterLongKeys(t *testing.T) {

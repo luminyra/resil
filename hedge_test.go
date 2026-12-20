@@ -206,3 +206,14 @@ func BenchmarkHedgeFirstCallSucceeds(b *testing.B) {
 		_ = h.Do(ctx, op)
 	}
 }
+
+func TestHedgeEndedContext(t *testing.T) {
+	cause := errors.New("client left")
+	ctx, cancel := context.WithCancelCause(t.Context())
+	cancel(cause)
+	calls := 0
+	err := Hedge{Delay: time.Second}.Do(ctx, func(context.Context) error { calls++; return nil })
+	if !errors.Is(err, cause) || calls != 0 {
+		t.Fatalf("got %v after %d calls, want the cause without a call", err, calls)
+	}
+}

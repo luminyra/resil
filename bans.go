@@ -630,7 +630,7 @@ func (b *Bans) ttl(rec BanRecord, now time.Time) time.Duration {
 func (b *Bans) Unban(ctx context.Context, key string) error {
 	sk := storeKey(b.name, key)
 	if b.local != nil {
-		b.local.Delete(ctx, sk)
+		_, _ = b.local.Delete(ctx, sk) // a MemoryBanStore never fails
 	}
 	var rev uint64
 	err := b.guard.do(ctx, func(ctx context.Context) error {
