@@ -219,7 +219,7 @@ err = bulkhead.Do(ctx, func(ctx context.Context) error {
 
 ### Stay within a rate limit
 
-A `Limiter` lets calls start at `Rate` per `Per` (one second by default) on average, and up to `Burst` at once after a quiet period. Further calls wait up to `MaxWait` for a token, in arrival order, and are rejected with `ErrLimited` as soon as it is clear the wait would be longer; with no `MaxWait` they are rejected at once. Create one per quota and share it:
+A `Limiter` lets calls start at `Rate` per `Per` (one second by default) on average, and up to `Burst` at once after a quiet period. Further calls wait up to `MaxWait` for a token, in arrival order, and are rejected with `ErrLimited` as soon as it is clear the wait would be longer; with no `MaxWait` they are rejected at once. A waiting call whose context ends gives its token back only if no later call has booked one since; otherwise the token is lost, so that calls never exceed the rate. Create one per quota and share it:
 
 ```go
 limiter, err := resil.NewLimiter(resil.LimiterConfig{
@@ -361,7 +361,7 @@ This replaces a hand-written limiter that keeps a token bucket per key in the da
 - The estimate assumes the previous window's calls were spread evenly, so it can admit a little more or less than a true sliding window; GCRA is exact.
 - GCRA in SQL refuses a call without writing; an `Add` that goes over the limit still adds to the window's counter, which only means the key stays rejected for the rest of the window.
 - The database's `now()` serves every instance alike in a hand-written query; `SQLCounterStore` uses each process's clock, like the windows themselves.
-- Keys are stored as given (`name:key@window`, or a SHA-256 digest for keys longer than 64 bytes); hash keys before passing them in if they hold personal data, such as client addresses, that should not sit in the database in the clear.
+- Keys are stored as given (`name:key@window`, or `#` and a SHA-256 digest for keys that are longer than 64 bytes, not valid UTF-8 or contain a NUL byte, which SQL text columns refuse); hash keys before passing them in if they hold personal data, such as client addresses, that should not sit in the database in the clear.
 
 ### Ban callers that keep misbehaving
 

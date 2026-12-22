@@ -134,6 +134,17 @@ func (r rate) book(tat, now time.Time, maxWait time.Duration) (time.Time, time.D
 	return tat, d, true
 }
 
+// refund returns the tat of a bucket at tat after the call that booked it to
+// booked gave up. The token goes back only while no later call has booked:
+// moving tat back past calls that still wait would give new calls the slots
+// those hold, and start more than burst at once.
+func (r rate) refund(tat, booked time.Time) time.Time {
+	if tat.Equal(booked) {
+		return tat.Add(-r.interval)
+	}
+	return tat
+}
+
 // NewLimiter returns a Limiter with a full bucket, or an error if cfg is
 // invalid. Rates above one call per nanosecond are treated as one per
 // nanosecond.
@@ -147,7 +158,9 @@ func NewLimiter(cfg LimiterConfig) (*Limiter, error) {
 // Do runs op once a token is available and returns its error unchanged. It
 // returns [ErrLimited] without calling op if no token would be available
 // within MaxWait or before ctx's deadline, or the cause of ctx without calling op if ctx has ended or
-// ends while the call is waiting; a call that gives up returns its token.
+// ends while the call is waiting. A call that gives up returns its token,
+// unless calls behind it have booked theirs: they keep the times they were
+// given.
 func (l *Limiter) Do(ctx context.Context, op func(context.Context) error) error {
 	_, err := l.Get(ctx, func(ctx context.Context) (struct{}, error) {
 		return struct{}{}, op(ctx)
@@ -169,7 +182,7 @@ func (l *Limiter) Get[T any](ctx context.Context, op func(context.Context) (T, e
 // never jumps the queue. Use it where the operation is not a function call,
 // such as in an HTTP middleware that answers 429 when Allow is false.
 func (l *Limiter) Allow() bool {
-	_, ok := l.reserve(0)
+	_, _, ok := l.reserve(0)
 	return ok
 }
 
@@ -177,7 +190,7 @@ func (l *Limiter) wait(ctx context.Context) error {
 	if ctx.Err() != nil {
 		return context.Cause(ctx)
 	}
-	d, ok := l.reserve(waitLimit(ctx, l.maxWait))
+	booked, d, ok := l.reserve(waitLimit(ctx, l.maxWait))
 	if !ok {
 		return ErrLimited
 	}
@@ -185,7 +198,7 @@ func (l *Limiter) wait(ctx context.Context) error {
 		return nil
 	}
 	if !Sleep(ctx, d) {
-		l.refund()
+		l.refund(booked)
 		return context.Cause(ctx)
 	}
 	return nil
@@ -204,10 +217,10 @@ func waitLimit(ctx context.Context, maxWait time.Duration) time.Duration {
 	return maxWait
 }
 
-// reserve books the next token and returns how long the caller must wait
-// until it is due. It books nothing and reports false if that wait would
+// reserve books the next token and returns the bucket's tat with it, for
+// refund, and how long the caller must wait until it is due. It books nothing and reports false if that wait would
 // exceed maxWait.
-func (l *Limiter) reserve(maxWait time.Duration) (time.Duration, bool) {
+func (l *Limiter) reserve(maxWait time.Duration) (time.Time, time.Duration, bool) {
 	now := time.Now()
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -215,12 +228,13 @@ func (l *Limiter) reserve(maxWait time.Duration) (time.Duration, bool) {
 	if ok {
 		l.tat = tat
 	}
-	return d, ok
+	return tat, d, ok
 }
 
-// refund returns the token of a call that gave up waiting.
-func (l *Limiter) refund() {
+// refund returns the token of a call that gave up waiting and had moved tat
+// to booked.
+func (l *Limiter) refund(booked time.Time) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.tat = l.tat.Add(-l.rate.interval)
+	l.tat = l.rate.refund(l.tat, booked)
 }

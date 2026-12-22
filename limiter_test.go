@@ -270,3 +270,54 @@ func TestLimiterConfigValidate(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+// Waiting calls that give up while others wait behind them must not hand
+// the times those hold to new calls.
+func TestLimitersKeepBurstWhenWaitersGiveUp(t *testing.T) {
+	cfg := LimiterConfig{Rate: 1, MaxWait: time.Hour}
+	for _, name := range []string{"Limiter", "KeyedLimiter"} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				do := mustLimiter(t, cfg).Do
+				if name == "KeyedLimiter" {
+					k := mustKeyed(t, cfg, 10)
+					do = func(ctx context.Context, op func(context.Context) error) error { return k.Do(ctx, "k", op) }
+				}
+				start := time.Now()
+				starts := make(chan time.Duration, 20)
+				call := func(ctx context.Context) {
+					go do(ctx, func(context.Context) error { starts <- time.Since(start); return nil })
+					synctest.Wait() // it ran or waits before the next call
+				}
+				call(t.Context())
+				var quit []context.CancelFunc
+				for range 9 {
+					ctx, cancel := context.WithCancel(t.Context())
+					quit = append(quit, cancel)
+					call(ctx)
+				}
+				call(t.Context()) // due at 10s
+				time.Sleep(900 * time.Millisecond)
+				for _, cancel := range quit { // each just before its token, and a new call in its place
+					cancel()
+					synctest.Wait()
+					call(t.Context())
+					time.Sleep(time.Second)
+				}
+				time.Sleep(time.Minute)
+				synctest.Wait()
+				close(starts)
+				last, n := -time.Second, 0
+				for at := range starts {
+					if at-last < time.Second {
+						t.Errorf("calls started at %s and %s, want 1s apart", last, at)
+					}
+					last, n = at, n+1
+				}
+				if n != 11 {
+					t.Errorf("%d calls ran, want 11", n)
+				}
+			})
+		})
+	}
+}

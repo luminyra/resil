@@ -9,6 +9,7 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+	"unicode/utf8"
 )
 
 // countingStore wraps a CounterStore, counts its calls and can fail them.
@@ -474,6 +475,32 @@ func TestStoreGuardTimeoutCause(t *testing.T) {
 		})
 		if !errors.Is(err, errStoreTimeout) || !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("got %v, want the store timeout cause matching DeadlineExceeded", err)
+		}
+	})
+}
+
+// textStore refuses the keys that PostgreSQL refuses in text.
+type textStore struct{ *MemoryCounterStore }
+
+func (s textStore) Add(ctx context.Context, key string, n int64, ttl time.Duration) (int64, error) {
+	if !utf8.ValidString(key) || strings.Contains(key, "\x00") {
+		return 0, errors.New("invalid byte sequence for encoding UTF8")
+	}
+	return s.MemoryCounterStore.Add(ctx, key, n, ttl)
+}
+
+// Keys that are not text must not trip the store's breaker, which would put
+// every key under the Failure policy.
+func TestSharedLimiterKeysThatAreNotText(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := mustShared(t, textStore{NewMemoryCounterStore()}, SharedLimiterConfig{
+			Limit: 1, Window: time.Hour, Failure: FailOpen,
+			OnStoreError: func(err error) { t.Error(err) },
+		})
+		for _, key := range []string{"x\x00", "x\xff", "\x00", "x\x00y", "clean", digestKey("x\x00")} {
+			if !l.Allow(t.Context(), key) || l.Allow(t.Context(), key) {
+				t.Errorf("key %q was not limited on its own", key)
+			}
 		}
 	})
 }

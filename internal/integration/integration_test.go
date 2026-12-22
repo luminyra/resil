@@ -58,6 +58,7 @@ func run(t *testing.T, db *sql.DB, table string) {
 				t.Fatal(err)
 			}
 		}
+		keysThatAreNotText(t, store)
 		if _, err := db.ExecContext(ctx, "DELETE FROM "+table); err != nil {
 			t.Fatal(err)
 		}
@@ -144,4 +145,21 @@ func run(t *testing.T, db *sql.DB, table string) {
 			}
 		})
 	})
+}
+
+// PostgreSQL refuses NUL and invalid UTF-8 in text. Such keys, as a client
+// may send, must be limited like any other rather than count as an outage.
+func keysThatAreNotText(t *testing.T, store *resil.SQLCounterStore) {
+	l, err := resil.NewSharedLimiter(store, "not-text", resil.SharedLimiterConfig{
+		Limit: 1, Window: time.Hour, Failure: resil.FailOpen, StoreTimeout: 10 * time.Second,
+		OnStoreError: func(err error) { t.Error(err) },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"x\x00", "x\xff", "\xc3\x28", "clean"} {
+		if !l.Allow(t.Context(), key) || l.Allow(t.Context(), key) {
+			t.Errorf("key %q was not limited on its own", key)
+		}
+	}
 }

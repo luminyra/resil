@@ -10,6 +10,19 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - nats: the conflict check uses `errors.AsType`. No behavior change.
 
+## [0.7.2] - 2026-12-22
+
+Released as `v0.7.2`.
+
+### Security
+
+- `SharedLimiter` and `Bans` store a key that is not valid UTF-8 or contains a NUL byte as a digest. PostgreSQL refuses such text, so a client that sent a few of them opened the store's breaker and put every key under the `Failure` policy: unlimited with `FailOpen`, rejected with `FailClosed`.
+
+### Fixed
+
+- `Limiter.Do` and `KeyedLimiter.Do` give the token of a call that gave up waiting back only if no later call has booked one since. The refund used to move new calls onto the times that waiting calls already held, so that more than `Burst` calls could start at once.
+- `Bans` passes `OnBan` the caller's key rather than the digest stored for keys longer than 64 bytes.
+
 ## [0.7.1] - 2026-12-20
 
 Released as `v0.7.1`.

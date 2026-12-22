@@ -450,3 +450,33 @@ func TestMemoryBanStore(t *testing.T) {
 		}
 	})
 }
+
+// OnBan gets the caller's key, not the form the store keeps.
+func TestBansOnBanKey(t *testing.T) {
+	for _, failing := range []bool{false, true} {
+		for _, key := range []string{"u-1", strings.Repeat("u", MaxKeyBytes+1), "u\x00", "u\xff"} {
+			var got string
+			var store BanStore = NewMemoryBanStore()
+			if failing {
+				store = brokenBanStore{store}
+			}
+			b, err := NewBans(store, "send", BanConfig{Threshold: 1, OnBan: func(key string, _ time.Duration) { got = key }})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if d, err := b.Violation(t.Context(), key); err != nil || d == 0 || got != key {
+				t.Errorf("OnBan got %q for %q: %s, %v", got, key, d, err)
+			}
+			if _, banned := b.Banned(t.Context(), key); !banned {
+				t.Errorf("%q is not banned", key)
+			}
+		}
+	}
+}
+
+// brokenBanStore fails every read, so that Bans records in the process.
+type brokenBanStore struct{ BanStore }
+
+func (brokenBanStore) Load(context.Context, string) (BanRecord, uint64, error) {
+	return BanRecord{}, 0, errors.New("down")
+}

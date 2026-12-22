@@ -2,12 +2,11 @@ package resil
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // StoreFailure says what a [SharedLimiter] or a [Bans] does while its shared
@@ -158,13 +157,14 @@ func (g *storeGuard) do(ctx context.Context, op func(context.Context) error) err
 }
 
 // storeKey returns the store key for a caller's key under name: name, a
-// colon and the key, or the key's hex SHA-256 digest if it is longer than
-// MaxKeyBytes, so that a key taken from a request costs bounded space in
-// the store however long it is.
+// colon and the key, or digestKey of the key if it is longer than
+// MaxKeyBytes, so that a key taken from a request costs bounded space in the
+// store however long it is, or if it is not valid UTF-8 or holds a NUL, which
+// PostgreSQL refuses in text: a few such keys must not pass for an outage of
+// the store, which every key would feel.
 func storeKey(name, key string) string {
-	if len(key) > MaxKeyBytes {
-		sum := sha256.Sum256([]byte(key))
-		key = "#" + hex.EncodeToString(sum[:])
+	if len(key) > MaxKeyBytes || !utf8.ValidString(key) || strings.IndexByte(key, 0) >= 0 {
+		key = digestKey(key)
 	}
 	return name + ":" + key
 }

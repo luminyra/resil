@@ -2,6 +2,8 @@ package resil
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"strings"
@@ -119,7 +121,7 @@ func TestKeyedLimiterDoWaitsAndRefunds(t *testing.T) {
 
 func TestKeyedLimiterRefundAfterForget(t *testing.T) {
 	k := mustKeyed(t, LimiterConfig{Rate: 1}, 1)
-	k.refund("missing", 1) // a forgotten bucket is full; nothing to return
+	k.refund("missing", booking{gen: 1}) // a forgotten bucket is full; nothing to return
 	if len(k.buckets) != 0 {
 		t.Fatal("refund created a bucket")
 	}
@@ -161,8 +163,15 @@ func TestKeyedLimiterLongKeys(t *testing.T) {
 		t.Fatal("a key of MaxKeyBytes does not get its own bucket")
 	}
 	for key := range k.buckets {
-		if len(key) > MaxKeyBytes {
+		if len(key) > len("#")+2*sha256.Size {
 			t.Fatalf("stored a %d-byte key", len(key))
+		}
+	}
+	// The digest of a long key names no bucket but its own.
+	sum := sha256.Sum256([]byte(long + "a"))
+	for _, digest := range []string{string(sum[:]), hex.EncodeToString(sum[:]), "#" + hex.EncodeToString(sum[:])} {
+		if !k.Allow(digest) {
+			t.Fatalf("%q shares the bucket of the key it is the digest of", digest)
 		}
 	}
 	if _, ok := k.buckets[short]; !ok {

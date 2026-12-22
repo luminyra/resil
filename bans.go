@@ -216,7 +216,7 @@ type BanConfig struct {
 	MaxKeys int
 
 	// OnBan, when set, is called when a call to Violation or Ban starts a
-	// ban, with the key and the ban's duration, such as to log it or to
+	// ban, with the key as the caller gave it and the ban's duration, such as to log it or to
 	// close the key's connections. It must not block.
 	OnBan func(key string, d time.Duration)
 
@@ -546,12 +546,12 @@ func (b *Bans) update(ctx context.Context, key string, change func(BanRecord, ti
 		return 0, context.Cause(ctx)
 	}
 	sk := storeKey(b.name, key)
-	until, now, rev, err := b.write(ctx, b.store, b.guard, sk, change)
+	until, now, rev, err := b.write(ctx, b.store, b.guard, key, change)
 	if err != nil {
 		if ctx.Err() != nil || b.local == nil || errors.Is(err, ErrStoreConflict) {
 			return 0, err
 		}
-		until, now, _, _ = b.write(ctx, b.local, nil, sk, change)
+		until, now, _, _ = b.write(ctx, b.local, nil, key, change)
 		rev = 0
 	}
 	if rev != 0 {
@@ -565,7 +565,8 @@ func (b *Bans) update(ctx context.Context, key string, change func(BanRecord, ti
 
 // write applies change to key's record in store and returns when key's ban
 // ends, the time it decided at, and the record's revision.
-func (b *Bans) write(ctx context.Context, store BanStore, guard *storeGuard, sk string, change func(BanRecord, time.Time) BanRecord) (until, now time.Time, rev uint64, err error) {
+func (b *Bans) write(ctx context.Context, store BanStore, guard *storeGuard, key string, change func(BanRecord, time.Time) BanRecord) (until, now time.Time, rev uint64, err error) {
+	sk := storeKey(b.name, key)
 	call := func(op func(context.Context) error) error {
 		if guard == nil {
 			return op(ctx)
@@ -601,7 +602,7 @@ func (b *Bans) write(ctx context.Context, store BanStore, guard *storeGuard, sk 
 			return time.Time{}, time.Time{}, 0, err
 		}
 		if next.Until.After(now) && b.onBan != nil {
-			b.onBan(strings.TrimPrefix(sk, b.prefix), next.Until.Sub(now))
+			b.onBan(key, next.Until.Sub(now))
 		}
 		return next.Until, now, rev, nil
 	}
