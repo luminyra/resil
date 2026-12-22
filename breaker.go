@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/luminyra/fp"
@@ -20,7 +21,35 @@ const (
 // ErrOpen is returned by a [Breaker] that refuses to run an operation,
 // because it is open or because its single half-open probe is already
 // running. It matches [ErrRejected], so [Retry] does not retry it by default.
+// Rejections from [Breaker.Do], [Breaker.Get] and [Breaker.Allow] wrap ErrOpen
+// in an [*OpenError] carrying the breaker state and remaining cooldown.
 var ErrOpen error = &rejection{"resil: breaker is open"}
+
+// OpenError is returned by a [Breaker] when it refuses a call. It wraps
+// [ErrOpen] (and therefore matches both [ErrOpen] and [ErrRejected] with
+// [errors.Is]) and reports the breaker state and suggested time to wait until
+// the next probe.
+type OpenError struct {
+	State      State
+	RetryAfter time.Duration
+}
+
+func (e *OpenError) Error() string { return ErrOpen.Error() }
+func (e *OpenError) Unwrap() error { return ErrOpen }
+
+// Outcome classifies how a completed call counts toward a [Breaker].
+type Outcome uint8
+
+const (
+	// OutcomeSuccess counts the call as a healthy response from the dependency.
+	OutcomeSuccess Outcome = iota
+	// OutcomeFailure counts the call as a dependency failure.
+	OutcomeFailure
+	// OutcomeIgnore excludes the call from breaker statistics (for example,
+	// caller cancellations or upstream rate limits). An ignored half-open
+	// probe releases the probe slot without closing or reopening the breaker.
+	OutcomeIgnore
+)
 
 // State is the state of a [Breaker].
 type State int
@@ -87,6 +116,13 @@ type BreakerConfig struct {
 	// calls count as failures.
 	IsFailure func(error) bool
 
+	// Classify is the three-state alternative to IsFailure: it classifies a
+	// non-nil error as [OutcomeSuccess], [OutcomeFailure], or [OutcomeIgnore]
+	// (which neither succeeds nor fails the breaker, e.g. upstream 429 rate
+	// limits). Set either IsFailure or Classify, not both. Context
+	// cancellations and [ErrRejected] are always ignored before Classify runs.
+	Classify func(error) Outcome
+
 	// OnStateChange, when set, is called after every state change. It runs
 	// on the goroutine that caused the change, after the breaker has
 	// released its lock, so calls for concurrent changes may arrive out of
@@ -118,6 +154,9 @@ func (cfg BreakerConfig) Validate() error {
 	if cfg.Cooldown < 0 {
 		errs = append(errs, fmt.Errorf("cooldown must not be negative, got %s", cfg.Cooldown))
 	}
+	if cfg.IsFailure != nil && cfg.Classify != nil {
+		errs = append(errs, errors.New("set either isFailure or classify, not both"))
+	}
 	if len(errs) > 0 {
 		return fmt.Errorf("resil: invalid breaker config: %w", errors.Join(errs...))
 	}
@@ -137,6 +176,7 @@ type Breaker struct {
 	minRequests   int
 	cooldown      time.Duration
 	isFailure     func(error) bool
+	classifyFn    func(error) Outcome
 	onStateChange func(from, to State)
 
 	mu         sync.Mutex
@@ -159,6 +199,7 @@ func NewBreaker(cfg BreakerConfig) (*Breaker, error) {
 		minRequests:   cfg.MinRequests,
 		cooldown:      cmp.Or(cfg.Cooldown, DefaultCooldown),
 		isFailure:     cfg.IsFailure,
+		classifyFn:    cfg.Classify,
 		onStateChange: cfg.OnStateChange,
 	}
 	if b.rate > 0 {
@@ -180,10 +221,60 @@ func (b *Breaker) State() State {
 	return state
 }
 
+// BreakerPermit is an admitted call on a [Breaker], obtained from
+// [Breaker.Allow]. Only the first call to Record, Success, Failure or Ignore
+// takes effect, even across copies. The zero BreakerPermit ignores all four.
+type BreakerPermit struct {
+	b          *Breaker
+	generation uint64
+	done       *atomic.Bool
+}
+
+// Record finishes the admitted call with the given outcome.
+func (p BreakerPermit) Record(o Outcome) {
+	if p.b == nil || p.done.Swap(true) {
+		return
+	}
+	p.b.complete(p.generation, o)
+}
+
+// Success finishes the admitted call as a success.
+func (p BreakerPermit) Success() { p.Record(OutcomeSuccess) }
+
+// Failure finishes the admitted call as a failure.
+func (p BreakerPermit) Failure() { p.Record(OutcomeFailure) }
+
+// Ignore finishes the admitted call without counting it toward breaker state.
+func (p BreakerPermit) Ignore() { p.Record(OutcomeIgnore) }
+
+// Allow checks whether a call may run against the dependency without wrapping
+// it in a function, for streaming or manual lifecycles. If the breaker is open
+// or its half-open probe is already running, Allow returns a zero
+// [BreakerPermit] and an [*OpenError] matching [ErrOpen]. Otherwise it returns
+// a BreakerPermit that the caller must finish once.
+func (b *Breaker) Allow() (BreakerPermit, error) {
+	generation, ok, from, to, openErr := b.admit()
+	if !ok {
+		b.notify(from, to)
+		return BreakerPermit{}, openErr
+	}
+	p := BreakerPermit{b: b, generation: generation, done: new(atomic.Bool)}
+	notified := false
+	defer func() {
+		if !notified {
+			p.Ignore()
+		}
+	}()
+	b.notify(from, to)
+	notified = true
+	return p, nil
+}
+
 // Do runs op if the breaker lets it through, and records the outcome. It
-// returns [ErrOpen] without calling op if the breaker is open, or half-open
-// with its probe already running; otherwise it returns op's error unchanged.
-// If op panics, the panic counts as a failure and is propagated.
+// returns an [*OpenError] matching [ErrOpen] without calling op if the breaker
+// is open, or half-open with its probe already running; otherwise it returns
+// op's error unchanged. If op panics, the panic counts as a failure and is
+// propagated.
 func (b *Breaker) Do(ctx context.Context, op func(context.Context) error) error {
 	_, err := b.Get(ctx, func(ctx context.Context) (struct{}, error) {
 		return struct{}{}, op(ctx)
@@ -193,45 +284,39 @@ func (b *Breaker) Do(ctx context.Context, op func(context.Context) error) error 
 
 // Get is like [Breaker.Do] for operations that return a value.
 //
-// A panic in OnStateChange or IsFailure propagates too, but says nothing
-// about the dependency: the call is released without being counted, so a
-// half-open breaker lets the next probe through.
+// A panic in OnStateChange, IsFailure or Classify propagates too, but says
+// nothing about the dependency: the call is released without being counted,
+// so a half-open breaker lets the next probe through.
 func (b *Breaker) Get[T any](ctx context.Context, op func(context.Context) (T, error)) (value T, err error) {
-	generation, ok, from, to := b.admit()
+	generation, ok, from, to, openErr := b.admit()
 	if !ok {
 		b.notify(from, to)
-		return value, ErrOpen
+		return value, openErr
 	}
 	// The call is completed exactly once, however Get ends; result says how
 	// far it got.
-	result := ignored
+	result := OutcomeIgnore
 	defer func() { b.complete(generation, result) }()
 	b.notify(from, to)
-	result = failure // until op returns, a panic or Goexit in it is a failure
+	result = OutcomeFailure // until op returns, a panic or Goexit in it is a failure
 	value, err = op(ctx)
-	result = ignored // a panic in IsFailure is not counted
+	result = OutcomeIgnore // a panic in IsFailure/Classify is not counted
 	result = b.classify(ctx, err)
 	return value, err
 }
 
-type outcome uint8
-
-const (
-	success outcome = iota
-	failure
-	ignored
-)
-
-func (b *Breaker) classify(ctx context.Context, err error) outcome {
+func (b *Breaker) classify(ctx context.Context, err error) Outcome {
 	switch {
 	case err == nil:
-		return success
+		return OutcomeSuccess
 	case canceledBy(ctx, err), errors.Is(err, ErrRejected):
-		return ignored
+		return OutcomeIgnore
+	case b.classifyFn != nil:
+		return b.classifyFn(err)
 	case b.isFailure != nil && !b.isFailure(err):
-		return success
+		return OutcomeSuccess
 	default:
-		return failure
+		return OutcomeFailure
 	}
 }
 
@@ -243,28 +328,31 @@ func canceledBy(ctx context.Context, err error) bool {
 	return ctxErr != nil && (errors.Is(err, ctxErr) || errors.Is(err, context.Cause(ctx)))
 }
 
-// admit reports whether a call may run, the generation it runs in, and the
-// state change to notify. The caller notifies, so that a call admitted as the
-// half-open probe is already set to complete if OnStateChange panics.
-func (b *Breaker) admit() (generation uint64, ok bool, from, to State) {
+// admit reports whether a call may run, the generation it runs in, the state
+// change to notify, and the rejection error when not admitted. The caller
+// notifies, so that a call admitted as the half-open probe is already set to
+// complete if OnStateChange panics.
+func (b *Breaker) admit() (generation uint64, ok bool, from, to State, openErr *OpenError) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	from, to = b.advance()
-	ok = true
 	switch b.state {
 	case Open:
-		ok = false
+		remaining := max(b.cooldown-time.Since(b.openedAt), 0)
+		return b.generation, false, from, to, &OpenError{State: Open, RetryAfter: remaining}
 	case HalfOpen:
-		ok = !b.probing
+		if b.probing {
+			return b.generation, false, from, to, &OpenError{State: HalfOpen, RetryAfter: b.cooldown}
+		}
 		b.probing = true
 	}
-	return b.generation, ok, from, to
+	return b.generation, true, from, to, nil
 }
 
 // complete records the outcome of a call admitted in the given generation.
 // Calls that started before the latest state change are ignored, so that a
 // slow call from before the breaker opened cannot affect the next phase.
-func (b *Breaker) complete(generation uint64, result outcome) {
+func (b *Breaker) complete(generation uint64, result Outcome) {
 	b.mu.Lock()
 	var from, to State
 	if generation == b.generation {
@@ -276,28 +364,28 @@ func (b *Breaker) complete(generation uint64, result outcome) {
 
 // record applies an outcome and returns the state change it caused, if any.
 // b.mu must be held.
-func (b *Breaker) record(result outcome) (from, to State) {
+func (b *Breaker) record(result Outcome) (from, to State) {
 	if b.state == HalfOpen {
 		b.probing = false
 		switch result {
-		case success:
+		case OutcomeSuccess:
 			return b.setState(Closed)
-		case failure:
+		case OutcomeFailure:
 			return b.setState(Open)
 		}
 		return Closed, Closed
 	}
-	if result == ignored {
+	if result != OutcomeSuccess && result != OutcomeFailure {
 		return Closed, Closed
 	}
 	if b.window != nil {
-		total, failed := b.window.add(time.Now(), result == failure)
-		if result == failure && total >= max(b.minRequests, 1) && float64(failed) >= b.rate*float64(total) {
+		total, failed := b.window.add(time.Now(), result == OutcomeFailure)
+		if result == OutcomeFailure && total >= max(b.minRequests, 1) && float64(failed) >= b.rate*float64(total) {
 			return b.setState(Open)
 		}
 		return Closed, Closed
 	}
-	if result == success {
+	if result == OutcomeSuccess {
 		b.streak = 0
 		return Closed, Closed
 	}

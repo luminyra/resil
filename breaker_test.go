@@ -44,7 +44,7 @@ func TestBreakerOpensAfterConsecutiveFailures(t *testing.T) {
 	}
 	called := false
 	err := b.Do(ctx, func(context.Context) error { called = true; return nil })
-	if err != ErrOpen || called {
+	if !errors.Is(err, ErrOpen) || called {
 		t.Fatalf("open breaker: err = %v, called = %v", err, called)
 	}
 }
@@ -89,7 +89,7 @@ func TestBreakerHalfOpenProbe(t *testing.T) {
 					return tt.probe(ctx)
 				})
 				<-started
-				if err := b.Do(ctx, succeed); err != ErrOpen {
+				if err := b.Do(ctx, succeed); !errors.Is(err, ErrOpen) {
 					t.Fatalf("second call during probe: err = %v", err)
 				}
 				close(release)
@@ -471,5 +471,157 @@ func TestBreakerCallbackPanicReleasesProbe(t *testing.T) {
 				t.Fatalf("next probe = %v, want it let through", err)
 			}
 		})
+	})
+}
+
+func TestBreakerOpenErrorDetails(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := mustBreaker(t, BreakerConfig{Failures: 1, Cooldown: 10 * time.Second})
+		b.Do(t.Context(), fail)
+		time.Sleep(3 * time.Second)
+
+		err := b.Do(t.Context(), succeed)
+		if !errors.Is(err, ErrOpen) || !errors.Is(err, ErrRejected) {
+			t.Fatalf("err = %v, want ErrOpen and ErrRejected", err)
+		}
+		if err.Error() != ErrOpen.Error() {
+			t.Fatalf("message = %q, want %q", err.Error(), ErrOpen.Error())
+		}
+		oe, ok := errors.AsType[*OpenError](err)
+		if !ok || oe.State != Open || oe.RetryAfter != 7*time.Second {
+			t.Fatalf("open error = %+v (ok=%t), want Open / 7s", oe, ok)
+		}
+
+		// After cooldown, a second concurrent call sees HalfOpen with Cooldown RetryAfter.
+		time.Sleep(7 * time.Second)
+		permit, err := b.Allow()
+		if err != nil {
+			t.Fatalf("probe Allow = %v", err)
+		}
+		_, err = b.Allow()
+		oe, ok = errors.AsType[*OpenError](err)
+		if !ok || !errors.Is(err, ErrOpen) || oe.State != HalfOpen || oe.RetryAfter != 10*time.Second {
+			t.Fatalf("half-open reject = %+v (ok=%t), want HalfOpen / 10s", oe, ok)
+		}
+		permit.Success()
+		if s := b.State(); s != Closed {
+			t.Fatalf("state after permit.Success = %s, want closed", s)
+		}
+	})
+}
+
+func TestBreakerClassify(t *testing.T) {
+	errRateLimit := errors.New("429")
+	errBadReq := errors.New("400")
+	b := mustBreaker(t, BreakerConfig{
+		FailureRate: 0.5,
+		Window:      time.Second,
+		MinRequests: 4,
+		Classify: func(err error) Outcome {
+			switch {
+			case errors.Is(err, errRateLimit):
+				return OutcomeIgnore
+			case errors.Is(err, errBadReq):
+				return OutcomeSuccess
+			default:
+				return OutcomeFailure
+			}
+		},
+	})
+	ctx := t.Context()
+	// Ignored errors neither count toward MinRequests nor dilute the failure rate.
+	for range 10 {
+		b.Do(ctx, func(context.Context) error { return errRateLimit })
+	}
+	if s := b.State(); s != Closed {
+		t.Fatalf("state after ignored errors = %s, want closed", s)
+	}
+	// Two 400s (success) + two 500s (failure) reach MinRequests=4 and 50% rate -> Open.
+	b.Do(ctx, func(context.Context) error { return errBadReq })
+	b.Do(ctx, func(context.Context) error { return errBadReq })
+	b.Do(ctx, fail)
+	if s := b.State(); s != Closed {
+		t.Fatalf("state after 3 counted calls = %s, want closed", s)
+	}
+	b.Do(ctx, fail)
+	if s := b.State(); s != Open {
+		t.Fatalf("state after 4 counted calls (50%% fail) = %s, want open", s)
+	}
+}
+
+func TestBreakerValidateClassifyConflict(t *testing.T) {
+	cfg := BreakerConfig{
+		IsFailure: func(error) bool { return true },
+		Classify:  func(error) Outcome { return OutcomeFailure },
+	}
+	if err := cfg.Validate(); err == nil {
+		t.Fatal("expected error when both IsFailure and Classify are set")
+	}
+}
+
+func TestBreakerAllowAndPermit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var broken bool
+		b := mustBreaker(t, BreakerConfig{
+			Failures: 2,
+			Cooldown: time.Second,
+			OnStateChange: func(from, to State) {
+				if to == HalfOpen && !broken {
+					broken = true
+					panic("callback panic")
+				}
+			},
+		})
+		// Zero permit is a safe no-op.
+		var zero BreakerPermit
+		zero.Success()
+		zero.Failure()
+		zero.Ignore()
+
+		// Duplicate calls on a permit (and copies) only count once.
+		p1, err := b.Allow()
+		if err != nil {
+			t.Fatalf("Allow 1: %v", err)
+		}
+		p1Copy := p1
+		p1.Failure()
+		p1.Failure()
+		p1Copy.Failure()
+		if s := b.State(); s != Closed {
+			t.Fatalf("state after duplicate Failure on single permit = %s, want closed", s)
+		}
+
+		p2, err := b.Allow()
+		if err != nil {
+			t.Fatalf("Allow 2: %v", err)
+		}
+		p2.Failure()
+		if s := b.State(); s != Open {
+			t.Fatalf("state after 2nd failure = %s, want open", s)
+		}
+
+		// OnStateChange panic in Allow releases the half-open probe slot cleanly.
+		time.Sleep(time.Second)
+		func() {
+			defer func() { _ = recover() }()
+			_, _ = b.Allow()
+		}()
+		p3, err := b.Allow()
+		if err != nil {
+			t.Fatalf("Allow after callback panic: %v", err)
+		}
+		// Ignore releases half-open probe without closing or reopening.
+		p3.Ignore()
+		if s := b.State(); s != HalfOpen {
+			t.Fatalf("state after probe Ignore = %s, want half-open", s)
+		}
+		p4, err := b.Allow()
+		if err != nil {
+			t.Fatalf("Allow after probe Ignore: %v", err)
+		}
+		p4.Success()
+		if s := b.State(); s != Closed {
+			t.Fatalf("state after probe Success = %s, want closed", s)
+		}
 	})
 }

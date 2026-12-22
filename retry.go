@@ -56,6 +56,13 @@ type Retry struct {
 	// never retried, whatever Retryable says.
 	Retryable func(error) bool
 
+	// WaitFor, when set, chooses the delay before the next attempt after a
+	// failed one, overriding [Retry.Backoff] (for example, to honor a server's
+	// Retry-After header via [ParseRetryAfter]). Returning ok == false falls
+	// back to Backoff(attempt). A negative wait is treated as zero. attempt is
+	// the number of the attempt that failed, starting at 1.
+	WaitFor func(attempt int, err error) (wait time.Duration, ok bool)
+
 	// OnRetry, when set, is called after a failed attempt and before waiting
 	// for the next one. attempt is the number of the attempt that failed,
 	// starting at 1. It runs on the caller's goroutine.
@@ -108,7 +115,7 @@ func (r Retry) Get[T any](ctx context.Context, op func(context.Context) (T, erro
 		if r.Budget != nil && !r.Budget.Withdraw() {
 			return value, err
 		}
-		wait := r.Backoff(attempt)
+		wait := r.delayFor(attempt, err)
 		if r.OnRetry != nil {
 			r.OnRetry(attempt, err, wait)
 		}
@@ -144,6 +151,15 @@ func (r Retry) Validate() error {
 }
 
 func (r Retry) retryable(err error) bool { return worthRetrying(r.Retryable, err) }
+
+func (r Retry) delayFor(attempt int, err error) time.Duration {
+	if r.WaitFor != nil {
+		if custom, ok := r.WaitFor(attempt, err); ok {
+			return max(custom, 0)
+		}
+	}
+	return r.Backoff(attempt)
+}
 
 // worthRetrying applies a Retryable setting: errors marked with Stop never
 // are, and a nil retryable rejects only rejections.

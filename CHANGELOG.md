@@ -6,6 +6,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- `Retry.WaitFor` lets a failed attempt override `Retry.Backoff` with a per-error delay (for example, from an HTTP `Retry-After` header parsed with `ParseRetryAfter`), falling back to `Backoff` when it returns `false`.
+- `BreakerConfig.Classify` classifies non-nil errors into three `Outcome` values (`OutcomeSuccess`, `OutcomeFailure`, `OutcomeIgnore`), so rate limits or other neutral errors neither trip the breaker nor dilute its failure rate.
+- `Breaker.Allow` returns a `BreakerPermit` (`Success`, `Failure`, `Ignore`, `Record`) for callers with manual or streaming lifecycles that cannot wrap a closure in `Do`/`Get`.
+- `OpenError` wraps `ErrOpen` (still matching `ErrOpen` and `ErrRejected` via `errors.Is`) and carries the breaker's `State` and remaining `RetryAfter` cooldown.
+
 ### Changed
 
 - nats: the conflict check uses `errors.AsType`. No behavior change.

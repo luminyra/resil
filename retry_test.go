@@ -363,3 +363,59 @@ func TestRetryValidate(t *testing.T) {
 		t.Fatalf("Do error = %v, want %v", err, want)
 	}
 }
+
+func TestRetryWaitFor(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		errHint := errors.New("rate limited")
+		errNeg := errors.New("past date")
+		var waits []time.Duration
+		calls := 0
+		r := Retry{
+			Attempts:   4,
+			Delay:      100 * time.Millisecond,
+			Multiplier: 2,
+			WaitFor: func(attempt int, err error) (time.Duration, bool) {
+				switch {
+				case errors.Is(err, errHint):
+					return 3 * time.Second, true
+				case errors.Is(err, errNeg):
+					return -5 * time.Second, true
+				default:
+					return 0, false
+				}
+			},
+			OnRetry: func(_ int, _ error, wait time.Duration) {
+				waits = append(waits, wait)
+			},
+		}
+		start := time.Now()
+		err := r.Do(t.Context(), func(context.Context) error {
+			calls++
+			switch calls {
+			case 1:
+				return errHint // WaitFor -> 3s
+			case 2:
+				return errBoom // fallback -> Backoff(2) = 200ms
+			case 3:
+				return errNeg // WaitFor(-5s) clamped -> 0
+			default:
+				return nil
+			}
+		})
+		if err != nil || calls != 4 {
+			t.Fatalf("err = %v, calls = %d", err, calls)
+		}
+		want := []time.Duration{3 * time.Second, 200 * time.Millisecond, 0}
+		if len(waits) != len(want) {
+			t.Fatalf("waits = %v, want %v", waits, want)
+		}
+		for i := range want {
+			if waits[i] != want[i] {
+				t.Fatalf("waits[%d] = %s, want %s", i, waits[i], want[i])
+			}
+		}
+		if elapsed := time.Since(start); elapsed != 3200*time.Millisecond {
+			t.Fatalf("elapsed = %s, want 3.2s", elapsed)
+		}
+	})
+}
