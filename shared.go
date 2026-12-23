@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -286,7 +287,7 @@ type counterTable struct {
 type counterEntry struct {
 	key  string
 	lock chan struct{} // held across a call to the store
-	win  int64         // the window this state is for
+	win  atomic.Int64  // the window this state is for; evict reads it without lock
 	prev int64         // the previous window's count, or -1 if not read
 	seen int64         // the highest count of win this process has seen
 	next int64         // the next booked position
@@ -312,7 +313,8 @@ func (t *counterTable) entry(ctx context.Context, key string, win int64) (*count
 		t.recent.MoveToFront(el)
 		e = el.Value.(*counterEntry)
 	} else {
-		e = &counterEntry{key: key, lock: make(chan struct{}, 1), win: win, prev: -1, next: 1}
+		e = &counterEntry{key: key, lock: make(chan struct{}, 1), prev: -1, next: 1}
+		e.win.Store(win)
 		t.evict(win)
 		t.entries[key] = t.recent.PushFront(e)
 	}
@@ -332,7 +334,7 @@ func (t *counterTable) entry(ctx context.Context, key string, win int64) (*count
 func (t *counterTable) evict(win int64) {
 	for range 2 {
 		oldest := t.recent.Back()
-		if oldest == nil || oldest.Value.(*counterEntry).win >= win {
+		if oldest == nil || oldest.Value.(*counterEntry).win.Load() >= win {
 			break
 		}
 		t.remove(oldest)
@@ -360,8 +362,9 @@ func (t *counterTable) take(ctx context.Context, l *SharedLimiter, key string) (
 	}
 	defer func() { <-e.lock }()
 
-	if e.win != win {
-		e.win, e.prev, e.seen, e.next, e.end = win, -1, 0, 1, 0
+	if e.win.Load() != win {
+		e.win.Store(win)
+		e.prev, e.seen, e.next, e.end = -1, 0, 1, 0
 	}
 	fits := func(pos int64) bool {
 		return float64(max(e.prev, 0))*weight+float64(pos) <= float64(l.limit)

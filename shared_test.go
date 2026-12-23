@@ -491,6 +491,21 @@ func (s textStore) Add(ctx context.Context, key string, n int64, ttl time.Durati
 
 // Keys that are not text must not trip the store's breaker, which would put
 // every key under the Failure policy.
+// A new key reads the window of the least recently used one, to make room,
+// while a call of that key moves it to the next window.
+func TestSharedLimiterEvictsWhileWindowsPass(t *testing.T) {
+	for range 200 {
+		l := mustShared(t, NewMemoryCounterStore(), SharedLimiterConfig{Limit: 10, Window: time.Millisecond})
+		l.Allow(t.Context(), "old")
+		time.Sleep(time.Millisecond)
+		var wg sync.WaitGroup
+		for _, key := range []string{"old", "new"} {
+			wg.Go(func() { l.Allow(t.Context(), key) })
+		}
+		wg.Wait()
+	}
+}
+
 func TestSharedLimiterKeysThatAreNotText(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		l := mustShared(t, textStore{NewMemoryCounterStore()}, SharedLimiterConfig{
