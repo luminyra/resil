@@ -10,6 +10,14 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - nats: the conflict check uses `errors.AsType`. No behavior change.
 
+## [0.8.1] - 2026-12-23
+
+Released as `v0.8.1`.
+
+### Fixed
+
+- `SharedLimiter`: a call for a new key no longer races with a call that moves another key to the next window. The new key could forget the other one's state as if it were unused.
+
 ## [0.8.0] - 2026-12-23
 
 Released as `v0.8.0`.
