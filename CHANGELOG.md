@@ -6,6 +6,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [nats 0.1.2] - 2026-12-27
+
+Released as `nats/v0.1.2`.
+
 ### Changed
 
 - nats: the conflict check uses `errors.AsType`. No behavior change.
