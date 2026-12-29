@@ -1,11 +1,11 @@
 github.com/klauspost/compress v1.21.0 h1:sGk6j2IOVftytfzKQhHFlCqk29knNsn5S4tp4k0vNGw=
 github.com/klauspost/compress v1.21.0/go.mod h1:LUdAzn7YLVvxLpc7y3V1m40wESHTgc1422pwwBSKYuI=
-github.com/luminyra/conc v0.4.0 h1:cDTZLWE9AH1j8HKOID4gF/ypaJZbNf1BXTz8GFTK2Hc=
-github.com/luminyra/conc v0.4.0/go.mod h1:wGEC8Q77KshiNth1dMiBZdFWc/IaQqQ5qmI9pHX3shk=
+github.com/luminyra/conc v0.6.0 h1:XakhcKwfMDQD8gMKn555HVnofy+rgvfuAdTFXZjdxcY=
+github.com/luminyra/conc v0.6.0/go.mod h1:wGEC8Q77KshiNth1dMiBZdFWc/IaQqQ5qmI9pHX3shk=
 github.com/luminyra/fp v0.3.0 h1:1pTdDi2gYOiZmXLiSzztl6QW+Ug6bxKJWpCMPjlMT+E=
 github.com/luminyra/fp v0.3.0/go.mod h1:PGgq34zIDXOg9MEN59SwlUvdlk0i7164DnqtDK+xYXA=
-github.com/luminyra/resil v0.7.0 h1:FMscUsUGIDhFwk3cHHsN+Z4MqoHoyUdtywe5AvjoCuA=
-github.com/luminyra/resil v0.7.0/go.mod h1:0JlNAMbJQyWT336ztIHVWZEbTuw2xg3CrpSmYzCP8AQ=
+github.com/luminyra/resil v0.8.1 h1:Xg2A/oCRcHlsgcWFDDsWeHeRCopT2oHA0JIG3KOxCkE=
+github.com/luminyra/resil v0.8.1/go.mod h1:0JlNAMbJQyWT336ztIHVWZEbTuw2xg3CrpSmYzCP8AQ=
 github.com/nats-io/nats.go v1.56.0 h1:z1p2yNGsIEoz1j6QhRMmZi4WEiaPBXBeg6qMIM27wzY=
 github.com/nats-io/nats.go v1.56.0/go.mod h1:y+DZoD1oBOYfZTU681eTUiUjI0vbqYGixNVFHcjHJ0k=
 github.com/nats-io/nkeys v0.5.1 h1:vO/05EdcfkZ7NgeGSSn3PQbeBqb/qAAjPIhDbxMAGg0=
