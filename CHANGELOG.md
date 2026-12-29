@@ -6,6 +6,16 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.8.2, nats 0.1.3, redis 0.2.2] - 2026-12-29
+
+Released as `v0.8.2`, `nats/v0.1.3`, `redis/v0.2.2`.
+
+### Dependencies
+
+- [`resil`](https://github.com/luminyra/resil/compare/v0.8.1...v0.8.2) updates its Go module dependencies, including `conc v0.6.0`.
+- [`nats`](https://github.com/luminyra/resil/compare/nats/v0.1.2...nats/v0.1.3) updates its Go module dependencies, including `resil v0.8.1`.
+- [`redis`](https://github.com/luminyra/resil/compare/redis/v0.2.1...redis/v0.2.2) updates its Go module dependencies, including `resil v0.8.1`, `veto v0.4.1`.
+
 ## [nats 0.1.2] - 2026-12-27
 
 Released as `nats/v0.1.2`.
