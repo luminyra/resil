@@ -185,7 +185,8 @@ type Breaker struct {
 	streak     int    // consecutive failures, in Failures mode
 	window     *window
 	openedAt   time.Time
-	probing    bool // a half-open probe is running
+	probing    bool      // a half-open probe is running
+	probedAt   time.Time // when it began
 }
 
 // NewBreaker returns a closed Breaker, or an error if cfg is invalid.
@@ -249,7 +250,7 @@ func (p BreakerPermit) Ignore() { p.Record(OutcomeIgnore) }
 
 // Allow checks whether a call may run against the dependency without wrapping
 // it in a function, for streaming or manual lifecycles. If the breaker is open
-// or its half-open probe is already running, Allow returns a zero
+// or a half-open probe began less than Cooldown ago and still runs, Allow returns a zero
 // [BreakerPermit] and an [*OpenError] matching [ErrOpen]. Otherwise it returns
 // a BreakerPermit that the caller must finish once.
 func (b *Breaker) Allow() (BreakerPermit, error) {
@@ -272,7 +273,8 @@ func (b *Breaker) Allow() (BreakerPermit, error) {
 
 // Do runs op if the breaker lets it through, and records the outcome. It
 // returns an [*OpenError] matching [ErrOpen] without calling op if the breaker
-// is open, or half-open with its probe already running; otherwise it returns
+// is open, or half-open with a probe running that began less than Cooldown
+// ago; otherwise it returns
 // op's error unchanged. If op panics, the panic counts as a failure and is
 // propagated.
 func (b *Breaker) Do(ctx context.Context, op func(context.Context) error) error {
@@ -341,10 +343,12 @@ func (b *Breaker) admit() (generation uint64, ok bool, from, to State, openErr *
 		remaining := max(b.cooldown-time.Since(b.openedAt), 0)
 		return b.generation, false, from, to, &OpenError{State: Open, RetryAfter: remaining}
 	case HalfOpen:
-		if b.probing {
-			return b.generation, false, from, to, &OpenError{State: HalfOpen, RetryAfter: b.cooldown}
+		// A probe may take long for reasons of its own, such as a stream.
+		// Others need not wait for it longer than for the first one.
+		if left := b.cooldown - time.Since(b.probedAt); b.probing && left > 0 {
+			return b.generation, false, from, to, &OpenError{State: HalfOpen, RetryAfter: left}
 		}
-		b.probing = true
+		b.probing, b.probedAt = true, time.Now()
 	}
 	return b.generation, true, from, to, nil
 }

@@ -102,6 +102,36 @@ func TestBreakerHalfOpenProbe(t *testing.T) {
 	}
 }
 
+func TestBreakerLongProbeAllowsAnother(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		b := mustBreaker(t, BreakerConfig{Failures: 1, Cooldown: 10 * time.Second})
+		b.Do(t.Context(), fail)
+		time.Sleep(10 * time.Second)
+		long, err := b.Allow()
+		if err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(6 * time.Second)
+		_, err = b.Allow()
+		if oe, ok := errors.AsType[*OpenError](err); !ok || oe.RetryAfter != 4*time.Second {
+			t.Fatalf("while the probe runs: %v", err)
+		}
+		time.Sleep(4 * time.Second)
+		second, err := b.Allow()
+		if err != nil {
+			t.Fatalf("second probe: %v", err)
+		}
+		if _, err := b.Allow(); !errors.Is(err, ErrOpen) {
+			t.Fatalf("third probe: %v", err)
+		}
+		second.Success()
+		long.Failure()
+		if s := b.State(); s != Closed {
+			t.Fatalf("state = %s", s)
+		}
+	})
+}
+
 func TestBreakerIgnoredProbeAllowsAnother(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		b := mustBreaker(t, BreakerConfig{Failures: 1, Cooldown: time.Second})

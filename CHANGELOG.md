@@ -6,6 +6,14 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.8.3] - 2027-01-01
+
+Released as `v0.8.3`.
+
+### Fixed
+
+- `Breaker`: a half-open breaker lets another probe through when the last one still runs after `Cooldown`. A long probe, such as a stream or a slow upload, kept a breaker from closing for as long as it ran.
+
 ## [0.8.2, nats 0.1.3, redis 0.2.2] - 2026-12-29
 
 Released as `v0.8.2`, `nats/v0.1.3`, `redis/v0.2.2`.

@@ -563,7 +563,7 @@ synctest.Test(t, func(t *testing.T) {
 | --- | --- | --- |
 | Closed | run and counted | Open, when the failure threshold is reached |
 | Open | rejected with `ErrOpen` | Half-open, once `Cooldown` has passed |
-| Half-open | one probe runs, the rest are rejected | Closed if the probe succeeds, Open if it fails |
+| Half-open | one probe runs, the rest are rejected; another one may start when it still runs after `Cooldown` | Closed if the probe succeeds, Open if it fails |
 
 The breaker moves from open to half-open lazily, on the next call or `State`, so it needs no background goroutine. Every state change starts a new generation, and a call that started in an earlier generation is not counted when it finishes, so a slow failure from before the breaker opened cannot reopen it after it has recovered. A panic in the operation counts as a failure and keeps propagating; a panic in `OnStateChange` or `IsFailure` propagates too but releases the call without counting it, so a half-open breaker never gets stuck. A call whose own context was cancelled or timed out, and that returned the context's error or its cause, is not counted at all, because it says nothing about the dependency; neither is a rejection by an inner bulkhead, limiter or breaker. The failure rate is measured over ten buckets that expire one at a time, so its memory use is fixed.
 
